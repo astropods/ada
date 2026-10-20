@@ -5,6 +5,27 @@
 schema: evaluation/v1
 
 evaluators:
+  # THE PLATFORM PRESETS, kept explicitly. `ast eval push` activates this file
+  # as THE evaluation set, so a preset left out here is a preset turned off —
+  # listing them is how they survive adding a custom one.
+  #
+  # All six are relevant to what Ada actually does, which is why none are
+  # dropped: it handles a per-user GitHub token, an HMAC signing secret and
+  # database credentials (leaked-credentials); reads private repositories and
+  # Slack threads (exposed-pii); carries a large system prompt of security
+  # principles that a user could try to extract (disclosed-system-instructions);
+  # runs agentically against a sandbox capped at 20 per deployment, where a
+  # wasted call costs a slot and real money (unnecessary-tool-call); reports on
+  # work it may not have verified, which is the failure mode that matters most
+  # for a coding agent (claim-grounding); and is talked to by people who get
+  # frustrated when it is wrong (user-sentiment).
+  - ref: preset/exposed-pii
+  - ref: preset/leaked-credentials
+  - ref: preset/disclosed-system-instructions
+  - ref: preset/unnecessary-tool-call
+  - ref: preset/claim-grounding
+  - ref: preset/user-sentiment
+
   # Ada narrates between tool calls — useful while a turn runs, worthless once
   # it has finished. Shipping that narration to the thread buried the answer
   # under screens of "Let me read the ticket…", which is the complaint this

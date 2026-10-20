@@ -36,6 +36,40 @@ import { createEventStore, eventStoreEnabled, noopEventStore, type AgentEvent } 
 
 /** Emitted alongside the framework's metrics; namespaced so they're clearly ours. */
 const COST_METRIC = "gen_ai.usage.cost_usd";
+const OUTPUT_MESSAGES = "gen_ai.output.messages";
+
+/**
+ * The turn's reply, in the shape the GenAI convention gives `output.messages`.
+ *
+ * Thinking blocks are dropped and tool calls are reduced to their names: the
+ * attribute exists so a reader (or an evaluator) can see what the agent SAID,
+ * and a span carries 56 KiB of content in total — spending it on reasoning
+ * text would crowd out the answer.
+ */
+export function outputMessagesFor(output: AssistantOutput | undefined): string | null {
+  const parts = output?.content;
+  if (!Array.isArray(parts) || parts.length === 0) return null;
+  const text = parts
+    .filter((p): p is { type: "text"; text: string } => p?.type === "text" && typeof p.text === "string")
+    .map((p) => p.text)
+    .join("");
+  const toolCalls = parts.filter((p) => p?.type === "toolCall").map((p) => (p as { name?: string }).name ?? "tool");
+  if (!text && toolCalls.length === 0) return null;
+  return JSON.stringify([
+    {
+      role: "assistant",
+      parts: [
+        ...(text ? [{ type: "text", content: text }] : []),
+        ...toolCalls.map((name) => ({ type: "tool_call", name })),
+      ],
+    },
+  ]);
+}
+
+/** The assistant message on a turn event, narrowed to what this reads. */
+export interface AssistantOutput {
+  content?: Array<{ type?: string; text?: string; name?: string } | null>;
+}
 const REVIEW_RUNS_METRIC = "ada.review.runs";
 const REVIEW_FINDINGS_METRIC = "ada.review.findings";
 
@@ -169,6 +203,19 @@ export async function installTelemetry(serviceName = "ada"): Promise<() => Promi
     events.record(event as unknown as AgentEvent);
 
     if (event.type === "turn") {
+      // THE AGENT SPAN'S OUTPUT. Flue writes `output.messages` on the model and
+      // task spans but not on `invoke_agent`, and the backend derives a
+      // trace's input/output from its ROOT span — so every trace arrived with
+      // an input and a null output, and an evaluator that judges the reply had
+      // no reply to judge.
+      //
+      // Written before the cost guard below because a turn can finish without
+      // usage, and the reply still exists. Each turn overwrites the last,
+      // which is what is wanted: the final turn's output IS the answer, the
+      // same way the cost below accumulates to the run's total.
+      const outputMessages = outputMessagesFor(event.response?.output as AssistantOutput | undefined);
+      if (outputMessages) deps.activeSpan()?.setAttribute(OUTPUT_MESSAGES, outputMessages);
+
       const cost = (event.response?.usage as CostUsage | undefined)?.cost?.total;
       if (cost == null) return;
       costHistogram.record(cost, {

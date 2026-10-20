@@ -228,3 +228,47 @@ test("emits a correctly parented GenAI trace for a real agent turn", async () =>
     "gen_ai.usage.cost_usd",
   );
 });
+
+/* ── The agent span's output ─────────────────────────────────────────────── */
+
+/**
+ * Flue writes `output.messages` on model and task spans but not on
+ * `invoke_agent`, and the backend derives a trace's input/output from its root
+ * span — so traces arrived with an input and a null output, and an evaluator
+ * that judges the reply had no reply to judge.
+ */
+
+test("a reply projects to the shape output.messages expects", async () => {
+  const { outputMessagesFor } = await import("../agent/telemetry/otel.ts");
+  const json = outputMessagesFor({ content: [{ type: "text", text: "Done — PR is open." }] })!;
+  expect(JSON.parse(json)).toEqual([
+    { role: "assistant", parts: [{ type: "text", content: "Done — PR is open." }] },
+  ]);
+});
+
+test("thinking is dropped and tool calls keep only their names", async () => {
+  const { outputMessagesFor } = await import("../agent/telemetry/otel.ts");
+  // A span carries 56 KiB of content in total. Reasoning text would crowd out
+  // the answer, which is the thing anyone reading the trace wants.
+  const json = outputMessagesFor({
+    content: [
+      { type: "thinking", text: "long private reasoning ".repeat(50) },
+      { type: "text", text: "Fixed the retry policy." },
+      { type: "toolCall", name: "bash" },
+    ],
+  })!;
+  expect(json).not.toContain("private reasoning");
+  expect(JSON.parse(json)[0].parts).toEqual([
+    { type: "text", content: "Fixed the retry policy." },
+    { type: "tool_call", name: "bash" },
+  ]);
+});
+
+test("a turn with nothing to say writes no attribute at all", async () => {
+  const { outputMessagesFor } = await import("../agent/telemetry/otel.ts");
+  // Better an absent attribute than an empty one: `null` is distinguishable
+  // from "the agent replied with nothing".
+  expect(outputMessagesFor(undefined)).toBeNull();
+  expect(outputMessagesFor({ content: [] })).toBeNull();
+  expect(outputMessagesFor({ content: [{ type: "thinking", text: "..." }] })).toBeNull();
+});
