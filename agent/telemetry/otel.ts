@@ -32,6 +32,7 @@
  */
 
 import type { FlueEvent } from "@flue/runtime";
+import { createEventStore, eventStoreEnabled, noopEventStore, type AgentEvent } from "./event-store.ts";
 
 /** Emitted alongside the framework's metrics; namespaced so they're clearly ours. */
 const COST_METRIC = "gen_ai.usage.cost_usd";
@@ -158,7 +159,15 @@ export async function installTelemetry(serviceName = "ada"): Promise<() => Promi
    */
   const costByOperation = new Map<string, number>();
 
+  // A durable copy of the same stream, when a deployment asks for one. Off by
+  // default and a no-op when off, so the subscriber below needs no branch.
+  const events = eventStoreEnabled() ? await createEventStore() : noopEventStore();
+
   const disposeMetrics = deps.observe((event) => {
+    // Buffered and flushed on a timer — never awaited here. `observe()` runs
+    // inside the agent's execution, so a slow INSERT would be a slow turn.
+    events.record(event as unknown as AgentEvent);
+
     if (event.type === "turn") {
       const cost = (event.response?.usage as CostUsage | undefined)?.cost?.total;
       if (cost == null) return;
@@ -204,6 +213,7 @@ export async function installTelemetry(serviceName = "ada"): Promise<() => Promi
   );
 
   return async () => {
+    await events.close();
     disposeMetrics();
     await disposeTracing();
   };
