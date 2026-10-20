@@ -1,6 +1,6 @@
 # Ada
 
-[![Deploy on Astropods](assets/deploy-button.svg)](https://astropods.com/astropods/ada-your-personal-coding-agent)
+[![Deploy on Astropods](assets/deploy-button.svg)](https://astropods.com/astropods/ada)
 
 **Ada** is a coding agent built on **[Flue 2.0](https://flueframework.com)**, the
 open TypeScript agent framework. The agent loop runs **in-process**; its event
@@ -12,8 +12,12 @@ AG-UI frontend. It's an Astropods/K8s workload.
 > **Why the name?** Named for **Ada Lovelace** (1815–1852), who wrote the first
 > algorithm intended to be carried out by a machine and is widely regarded as the
 > first computer programmer — a fitting namesake for an agent that writes and runs
-> code for you. The Astropods blueprint deploys as
-> **`ada-your-personal-coding-agent`** because a bare `ada` isn't a valid blueprint name.
+> code for you. The Astropods blueprint deploys as **`ada`** — which `astropods.yml`
+> declares and `ast spec validate` accepts. (It deployed as
+> `ada-your-personal-coding-agent` for a while on the belief that a bare `ada`
+> was rejected; it is not. Names must be 2-63 lowercase alphanumeric characters
+> with hyphens, start with a letter, end alphanumeric, and avoid the reserved
+> `astro`/`agent`/`model`/`integration` — `ada` meets all of it.)
 
 > Status: **usable, with SCAFFOLD edges.** Real: multi-turn conversations
 > durable in Postgres, isolated execution in a secret-less sandbox container,
