@@ -20,6 +20,7 @@
  */
 
 import { resolveModel, sandboxEnv } from "../config/model.ts";
+import type { AppSummary } from "../auth/github-app.ts";
 import { sandboxMode } from "../session/sandbox-mode.ts";
 import { sandboxHost } from "../session/remote-sandbox.ts";
 import type { RepoSpec } from "../session/repo.ts";
@@ -47,12 +48,13 @@ export interface SessionEnv {
   remote?:
     | { kind: "container"; baseUrl: string; token?: string; subdir?: string }
     | { kind: "astro"; subdir?: string };
-  /** Scrubbed env for the local sandbox, incl. GH_TOKEN when connected. */
+  /** Scrubbed env for the sandbox, incl. the app's GH_TOKEN when installed. */
   sandboxEnv: Record<string, string | undefined>;
-  /** Whether the GitHub App is provisioned on this deployment at all. */
+  /** Whether the GitHub App is configured on this deployment at all. */
   githubConfigured: boolean;
-  /** Whether THIS user has connected their GitHub account. */
+  /** Whether this turn holds an installation token, so `git`/`gh` act as the app. */
   githubConnected: boolean;
+  githubApp?: AppSummary;
   /** The repo this thread is bound to, if any. */
   repo?: RepoSpec;
   /** Messaging/platform identity that owns the session (telemetry attribution). */

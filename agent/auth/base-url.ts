@@ -2,23 +2,11 @@
  * The agent's own public base URL — one source of truth for every URL we hand
  * to a browser or register with GitHub.
  *
- * This matters more than it looks. Three separate places need to agree on it,
- * and if any two disagree the OAuth flow breaks in a way that surfaces as a
- * confusing 404:
- *
- *   - the App manifest's `callback_urls` / `redirect_url` (auth/setup.ts),
- *     registered with GitHub once at App-creation time;
- *   - the `redirect_uri` on the authorize redirect AND on the code exchange
- *     (auth/github-app.ts) — GitHub rejects the exchange if they differ, and
- *     rejects the authorize if it isn't a registered callback URL;
- *   - the connect link handed to a chat user (auth/connect.ts).
- *
- * Previously each of those computed `ASTRO_EXTERNAL_AGENT_URL ?? localhost:$PORT`
- * for itself. That is correct when deployed (the env var is set) but wrong under
- * `ast project start`, which maps the container's port to a different one on the
- * host: the manifest registered the container's own port while the browser
- * reaches the agent on the mapped one. GitHub then sent the browser to a port
- * where the agent isn't listening — the reported 404.
+ * The GitHub App setup page builds every link it hands GitHub on this value,
+ * resolved without a request, so only steps 1 and 3 below apply to it. Links
+ * sent to chat (watch links) use it too. Under `ast project start`
+ * the container's port differs from the one the browser reaches, so a value
+ * computed from PORT alone points at a port nothing listens on.
  *
  * Step 2 cannot save a link sent to CHAT: there is no request to derive from,
  * so it falls to step 3 and offers a port only reachable inside the container.
@@ -74,9 +62,4 @@ export function resolveBaseUrl(
   if (host && LOOPBACK_HOST.test(host)) return `http://${host}`;
 
   return `http://localhost:${env.PORT ?? 8080}`;
-}
-
-/** The OAuth callback GitHub redirects to. Must match what the App registered. */
-export function callbackPath(baseUrl: string): string {
-  return `${stripTrailingSlash(baseUrl)}/auth/github/callback`;
 }

@@ -20,7 +20,14 @@ agent:
     # astro-server) — this agent needs NO Slack tokens. frontend + messaging
     # coexist: our UI on its hostname, Slack/web on the sidecar's routes.
     messaging: true
-
+  # Jobs Ada takes on the agent mesh. A room's observer sends a `code.pr` task
+  # as an ordinary conversation (title plus description), and Ada opens the pull
+  # request as its GitHub App. The mesh adapter itself is chosen at deploy time
+  # (the deployment's adapters, or `interfaces: [web, slack, mesh]` in
+  # astropods.deploy.yml): blueprint/v1 has no `agent.interfaces.adapters`.
+  jobs:
+    - name: code.pr
+      description: "Open a pull request that implements a finding's prompt"
 
 # Route model calls through the Astro AI Gateway instead of a personal key.
 # Injects ASTRO_GATEWAY_URL + ASTRO_GATEWAY_API_KEY (virtual key). config/model.ts
@@ -32,21 +39,70 @@ models:
     provider: gateway
 
 inputs:
-  # GitHub App provisioning is web-driven. List the email addresses allowed to
-  # set it up (comma-separated). An admin opens the web UI and clicks "Set up
-  # GitHub App", which walks GitHub's App-Manifest flow — creating a correctly-
-  # configured GitHub App (callback, permissions) in a couple clicks and storing
-  # its OAuth credentials in the DB. No manual App registration, no client
-  # id/secret to copy. Regular users then connect their own GitHub with
-  # `/connect-github` in chat. Leave unset and any signed-in user may perform the
-  # INITIAL setup (once the App is configured, provisioning locks so no one can
-  # overwrite it — set this to re-enable admin re-provisioning). Emails are matched
-  # (case-insensitively) against the ALB-verified identity, so setup is web-only.
+  # Who administers Ada: cross-user conversation views and the GitHub App setup
+  # page at /github-app. Matched case-insensitively against the ALB-verified
+  # login email, so setup is web-only. Leave unset and any signed-in user is an
+  # admin.
   ADMIN_EMAILS:
     name: ADMIN_EMAILS
     datatype: string
     optional: true
-    description: "Optional: comma-separated admin emails allowed to set up the GitHub App (matched against the verified login email). Unset = any signed-in user can do the initial setup."
+    description: "Optional: comma-separated admin emails, matched against the verified login email. Admins open the GitHub App setup page. Unset = any signed-in user."
+    display-as: short-text
+  # Ada works on GitHub as its own GitHub App, installed on one organization or
+  # user. Bring an existing app with GITHUB_APP_CLIENT_ID and
+  # GITHUB_APP_PRIVATE_KEY, so a redeploy never creates another; or leave them
+  # empty and create one from the setup page, which needs GITHUB_APP_STORE_KEY.
+  # Leave GITHUB_APP_OWNER empty and GitHub is off.
+  GITHUB_APP_OWNER:
+    name: GITHUB_APP_OWNER
+    datatype: string
+    optional: true
+    description: "The GitHub organization (or user) Ada's GitHub App is installed on. Empty = GitHub off."
+    display-as: short-text
+  GITHUB_APP_OWNER_TYPE:
+    name: GITHUB_APP_OWNER_TYPE
+    datatype: string
+    optional: true
+    default: "organization"
+    description: "Whether GITHUB_APP_OWNER is an organization or a personal account."
+    display-as: select
+    options: ["organization", "user"]
+  GITHUB_APP_CLIENT_ID:
+    name: GITHUB_APP_CLIENT_ID
+    datatype: string
+    optional: true
+    description: "Bring your own app: its client ID (Iv23li...), from the app's settings page. Empty = create the app from the setup page."
+    display-as: short-text
+  GITHUB_APP_PRIVATE_KEY:
+    name: GITHUB_APP_PRIVATE_KEY
+    datatype: string
+    secret: true
+    optional: true
+    description: "Bring your own app: a private key (PEM) generated on the app's settings page. Literal \\n escapes are accepted."
+    display-as: long-text
+  GITHUB_APP_CLIENT_SECRET:
+    name: GITHUB_APP_CLIENT_SECRET
+    datatype: string
+    secret: true
+    optional: true
+    description: "Optional: the app's client secret. Only user sign-in through the app needs it, which Ada doesn't use yet."
+    display-as: short-text
+  # Encrypts the app's state on the agent's /data disk (a created app's key, the
+  # installation). 32 random bytes in base64: `openssl rand -base64 32`. Lose it
+  # and the file can't be read: delete it and set up again.
+  GITHUB_APP_STORE_KEY:
+    name: GITHUB_APP_STORE_KEY
+    datatype: string
+    secret: true
+    optional: true
+    description: "Key for the encrypted GitHub App store on /data, from `openssl rand -base64 32`. Required to create the app from the setup page."
+    display-as: short-text
+  GITHUB_APP_NAME:
+    name: GITHUB_APP_NAME
+    datatype: string
+    optional: true
+    description: "Name the setup page asks GitHub for when it creates the app. Names are unique across github.com. Default ada-<owner>."
     display-as: short-text
   # Optional opt-out of the Astro AI Gateway (see astro_ai_gateway above). Provide
   # your own Anthropic API key and model calls go DIRECTLY to api.anthropic.com
@@ -98,23 +154,22 @@ inputs:
     description: "Run an independent code-reviewer pass on substantive changes. Can be toggled per conversation by asking Ada."
     display-as: select
     options: ["true", "false"]
-  # Base URL a BROWSER uses. Normally derived; set it when that cannot work —
-  # a connect link sent to CHAT has no request to derive from, so it falls back
-  # to the container's own port, which nothing outside the container can reach.
-  # A deployment sets ASTRO_EXTERNAL_AGENT_URL instead. The callback must also
-  # be registered with the GitHub App.
+  # Base URL a BROWSER uses. A deployment sets ASTRO_EXTERNAL_AGENT_URL; set
+  # this locally when the browser's port differs from the container's. The
+  # GitHub App setup page builds every link it hands GitHub on it, and a watch
+  # link sent to chat has no request to derive one from.
   PUBLIC_BASE_URL:
     name: PUBLIC_BASE_URL
     datatype: string
     optional: true
-    description: "Base URL a browser uses to reach this agent, e.g. http://localhost:3200. Leave empty to derive it; required for GitHub connect links sent to chat."
+    description: "Base URL a browser uses to reach this agent, e.g. http://localhost:3200. Leave empty to derive it; the GitHub App setup page uses it."
     display-as: short-text
   # Where the model's commands run. `auto` is the behaviour before there was a
   # choice: the container when injected, in-process otherwise. `astro` is opt-in
   # while proven, and reversible without a code change.
   #
   # `local` runs commands IN THE CONTROL PLANE, which holds the database
-  # credentials, the App secret and the HMAC key — useful in development, not a
+  # credentials, the GitHub App key and the HMAC key — useful in development, not a
   # deployment option. Neither remote mode falls back to it.
   ADA_SANDBOX:
     name: ADA_SANDBOX
@@ -124,19 +179,6 @@ inputs:
     description: "Where the model's commands run. auto = as injected (container, else in-process); astro = a platform MicroVM per conversation; local = in-process, NOT isolated."
     display-as: select
     options: ["auto", "astro", "container", "local"]
-  # GitHub App visibility. Default PRIVATE (single-tenant): only the account that
-  # created the App can install it — right when one user/org runs their own Ada.
-  # Set "true" for MULTI-TENANT: a PUBLIC App any teammate can install on THEIR
-  # repos and connect via chat. Public only means "installable by others"; each
-  # install is still explicit + repo-scoped, and the client secret stays secret.
-  GITHUB_APP_PUBLIC:
-    name: GITHUB_APP_PUBLIC
-    datatype: string
-    optional: true
-    default: "false"
-    description: "Provision the GitHub App as public (multi-tenant: installable by other users). Default false = private/single-tenant."
-    display-as: select
-    options: ["false", "true"]
 
 # Platform execution sandbox — one MicroVM per conversation. Declaring this
 # section is the whole switch; there is no local sandbox runtime, so a local run
@@ -201,8 +243,8 @@ sandbox:
 knowledge:
   # Platform-managed Postgres, injecting POSTGRES_HOST/PORT/USER/PASSWORD/DB.
   # Two consumers share it:
-  #   - Ada's own Store: per-user GitHub OAuth tokens, App credentials, repo
-  #     bindings, the HMAC signing secret (`github_tokens`, `kv`).
+  #   - Ada's own Store: repo bindings and the HMAC signing secret (`kv`).
+  #     The GitHub App's state lives in an encrypted file on /data instead.
   #   - Flue's conversation persistence via @flue/postgres (`flue_*`), which is
   #     what makes a conversation survive a restart or redeploy. It owns its
   #     schema; agent/db.ts only supplies the driver.
@@ -215,11 +257,11 @@ knowledge:
   # Isolated execution sandbox — where the model's commands actually run.
   #
   # This container holds NONE of the control plane's secrets: no database
-  # credentials, no GitHub App client secret, no HMAC signing key, no model
+  # credentials, no GitHub App private key, no HMAC signing key, no model
   # credential. It implements Flue's `SandboxDriver` over HTTP (nine filesystem
-  # and shell operations, no agent concepts), and the control plane sends a
-  # user's GH_TOKEN per command so it lives only as long as the command using
-  # it. A rogue `bash` the model runs therefore reaches at most one
+  # and shell operations, no agent concepts), and the control plane sends the
+  # GitHub App's installation token per command, so it lives only as long as
+  # the command using it. A rogue `bash` the model runs therefore reaches at most one
   # conversation's checkout, in a process with nothing else worth taking.
   #
   # Every path is resolved inside the requesting instance's own directory and

@@ -5,6 +5,7 @@
     "": {
       "name": "ada",
       "dependencies": {
+        "@astropods/github-appsdk": "./vendor/astropods-github-appsdk-0.1.0.tgz",
         "@astropods/adapter-core": "^0.12.1",
         "@earendil-works/pi-ai": "0.83.0",
         "@flue/cli": "2.0.3",
@@ -42,6 +43,8 @@
     "@anthropic-ai/sdk": ["@anthropic-ai/sdk@0.91.1", "", { "dependencies": { "json-schema-to-ts": "^3.1.1" }, "peerDependencies": { "zod": "^3.25.0 || ^4.0.0" }, "optionalPeers": ["zod"], "bin": { "anthropic-ai-sdk": "bin/cli" } }, "sha512-LAmu761tSN9r66ixvmciswUj/ZC+1Q4iAfpedTfSVLeswRwnY3n2Nb6Tsk+cLPP28aLOPWeMgIuTuCcMC6W/iw=="],
 
     "@astropods/adapter-core": ["@astropods/adapter-core@0.12.1", "", { "dependencies": { "@opentelemetry/api": "^1.9.0", "@opentelemetry/exporter-trace-otlp-http": "^0.200.0", "@opentelemetry/resources": "^2.1.0", "@opentelemetry/sdk-trace-node": "^2.1.0", "@opentelemetry/semantic-conventions": "^1.30.0", "jose": "^6.2.12", "pino": "^10.3.1" }, "peerDependencies": { "@astropods/messaging": "latest" } }, "sha512-oXZHGHuAHKlXRX6QFI5GtjbzLp/HA1MlxryE1GHwKeDVZoazuGskXUXOSx4uHO1B3nvjsB+UQH6QGr1VS+RmWw=="],
+
+    "@astropods/github-appsdk": ["@astropods/github-appsdk@./vendor/astropods-github-appsdk-0.1.0.tgz", { "bin": { "github-appsdk": "./dist/cli.js" } }],
 
     "@astropods/messaging": ["@astropods/messaging@0.2.0", "", { "dependencies": { "@grpc/grpc-js": "^1.9.0", "@grpc/proto-loader": "^0.7.10" } }, "sha512-0atGEha7k1KYVgowCFkxHlXWF1eZYX4fY1TxFOm3w9HinE/RQtCFtcXIkqKHTOnV07hjZXArpWiye8JBEEbd9A=="],
 

@@ -1,20 +1,8 @@
 /**
- * Signed links for the chat-driven GitHub flows: a per-user "connect" link and
- * an operator "setup" link (App provisioning). Both are minted in the messaging
- * adapter after the relevant chat-side check (DM-only; setup also admin-only)
- * and clicked in a browser to complete the OAuth / App-Manifest round-trip.
- *
- * The browser frontend keys a user's GitHub token by the `bridge_uid` cookie.
- * Messaging users have no such cookie — the sidecar identifies them by
- * StreamOptions.userId instead. So a Slack user must connect GitHub under THAT
- * identity: the adapter hands them a link that carries their userId, signed so
- * it can't be forged to bind someone else's identity.
- *
- * The link points at the normal /auth/github/login with a `link` param; the
- * server verifies it and runs the same OAuth flow, but stores the resulting
- * token under the carried userId (see index.ts githubLogin). Signing uses an
- * auto-generated server secret persisted in the Store (no operator config),
- * with node:crypto to stay dependency-free.
+ * Signed, time-limited links bound to a messaging user. Today that is the
+ * watch link a chat user follows to see their own turn run. Each token names
+ * its kind, so one kind is never accepted as another. Signing uses an
+ * auto-generated server secret persisted in the Store (no operator config).
  */
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
@@ -122,19 +110,6 @@ export function verifyLinkClaims(
 
 export function verifyLink(token: string | null | undefined, kind: LinkKind, secret: string): string | null {
   return verifyLinkClaims(token, kind, secret)?.userId ?? null;
-}
-
-/**
- * Link a messaging user clicks to connect their own GitHub account.
- *
- * Usually minted from chat, where there is no HTTP request to derive an origin
- * from — so this relies on `PUBLIC_BASE_URL` / `ASTRO_EXTERNAL_AGENT_URL` being
- * set, which is the case in any deployment that has Slack attached. `baseUrl`
- * is accepted for the browser-initiated path. See auth/base-url.ts.
- */
-export function buildConnectUrl(userId: string, secret: string, baseUrl?: string): string {
-  const base = baseUrl ?? resolveBaseUrl();
-  return `${base}/auth/github/login?link=${encodeURIComponent(mintLink("connect", userId, secret))}`;
 }
 
 /**

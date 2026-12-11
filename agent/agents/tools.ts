@@ -16,15 +16,15 @@
 import { defineTool } from "@flue/runtime";
 import * as v from "valibot";
 import { cloneCommand, parseRepoSpec } from "../session/repo.ts";
-import { getSessionEnv, setCheckoutDir } from "./session-env.ts";
+import { setCheckoutDir } from "./session-env.ts";
+import { getGitHubApp, SETUP_PATH } from "../auth/github-app.ts";
+import { resolveBaseUrl } from "../auth/base-url.ts";
 import { readRepoRules, renderRules, sandboxExec } from "./repo-rules.ts";
 
 /**
- * Clone (or reuse) a GitHub repository, using the connected user's App token,
- * and hand back the project's own conventions along with it.
- *
- * Bound to one instance id so the token is resolved from that session's context
- * rather than passed through the model.
+ * Clone (or reuse) a GitHub repository with the GitHub App's installation
+ * token, and hand back the project's own conventions along with it. A
+ * repository the installation doesn't cover fails with how to add it.
  */
 export function checkoutRepo(instanceId: string) {
   return defineTool({
@@ -55,14 +55,14 @@ export function checkoutRepo(instanceId: string) {
       if (!spec) {
         throw new Error(`"${data.repo}" is not a valid repository — use the form owner/repo.`);
       }
-      const env = getSessionEnv(instanceId);
-      const token = env.sandboxEnv.GH_TOKEN;
-      if (!token) {
+      const github = getGitHubApp();
+      if (!github) {
         throw new Error(
-          "GitHub is not connected for this user, so private repositories are unreachable. " +
-            "Ask the user to send `connect github` in chat.",
+          "GitHub isn't set up on this agent, so repositories are unreachable. " +
+            `An admin sets up Ada's GitHub App at ${resolveBaseUrl()}${SETUP_PATH}.`,
         );
       }
+      const token = await github.tokenFor(spec);
 
       const sandbox = harness.sandbox;
       const dir = spec.repo;
