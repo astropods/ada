@@ -27,7 +27,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # git uses gh's credential helper for github.com; gh vends whatever token is in
-# GH_TOKEN at runtime — the sandbox env carries the user's per-session OAuth
+# GH_TOKEN at runtime: the sandbox env carries the GitHub App's installation
 # token there (agent/config/model.ts). No static token baked in; nothing to
 # strip if a session is unauthenticated.
 RUN git config --system credential."https://github.com".helper "!gh auth git-credential"
@@ -55,6 +55,7 @@ ENV NODE_ENV=production \
 # bun, because bun.lock is this repo's real lockfile; `--frozen-lockfile` fails
 # the build rather than silently resolving if the two drift apart.
 COPY package.json bun.lock ./
+COPY vendor ./vendor
 RUN npm install -g bun@1.3.9 --no-audit --no-fund \
  && bun install --frozen-lockfile --production \
  && rm -rf /root/.bun/install/cache \

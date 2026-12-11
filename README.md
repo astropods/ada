@@ -17,9 +17,9 @@ AG-UI frontend. It's an Astropods/K8s workload.
 
 > Status: **usable, with SCAFFOLD edges.** Real: multi-turn conversations
 > durable in Postgres, isolated execution in a secret-less sandbox container,
-> GitHub per-user OAuth, the Astro AI Gateway path, Slack/web messaging,
+> GitHub as its own GitHub App, the Astro AI Gateway path, Slack/web messaging,
 > secure-by-default enforcement, and OTel tracing. Still `TODO`: AG-UI event-log
-> GC, cookie signing, and token encryption-at-rest (grep the source, and see
+> GC and cookie signing (grep the source, and see
 > Limitations).
 
 ## Why Flue, and not the Claude Agent SDK
@@ -81,8 +81,8 @@ the framework.
 
 The whole agent is a function. Flue's hooks decide what it can do, and the
 decision is re-made on every render — which is why the GitHub guidance and the
-`checkout_repo` tool appear the moment a user connects, mid-conversation, with
-no restart:
+`checkout_repo` tool appear the moment the GitHub App is installed,
+mid-conversation, with no restart:
 
 ```ts
 // agent/agents/ada.ts
@@ -127,8 +127,9 @@ Open `http://localhost:8080/`, type a prompt (e.g. "read package.json and tell
 me the version"), and watch the AG-UI stream render as chat. Keep replying to
 continue the same session — follow-up turns resume the prior context in the same
 workspace. The UI shows a per-session token/cost readout, a session-history
-switcher (**＋ New session**), and a gear **Settings** panel (identity + GitHub
-connect/setup).
+switcher (**＋ New session**), and a gear **Settings** panel (identity, the
+GitHub App's state and the repositories it covers, and a link to its setup page
+for admins).
 
 **Debug inspector (`?debug`):** the built-in client is a clean single-column
 chat by default. Append **`?debug`** (`http://localhost:8080/?debug`) to reveal
@@ -173,9 +174,9 @@ Reads, aborts and attachment fetches over the native router are untouched.
 | `DELETE /sessions/:id` | Drop a session (event log, workspace, Flue state) |
 | `GET  /sessions/:id/events` | SSE AG-UI stream; honours `Last-Event-ID` replay |
 | `GET  /conversations` | List handled conversations (admin-gated) |
-| `GET  /api/whoami` | Resolved identity + admin + GitHub connection state |
-| `GET  /auth/github/login` · `/callback` · `/status` | Per-user GitHub App OAuth |
-| `GET  /api/setup/github/start` · `/callback` · `/api/setup/status` | Web-driven GitHub App provisioning |
+| `GET  /api/whoami` | Resolved identity + admin + the GitHub App's state |
+| `GET  /api/github/repos` | Repositories the GitHub App's installation covers |
+| `GET  /github-app` · `POST /github-app/create` · `GET /github-app/callback` · `GET /github-app/installed` | The GitHub App's setup page, served by `@astropods/github-appsdk` (admin-gated) |
 | `GET  /agents/ada/:id` · `/abort` · `/attachments/:aid` | Flue's native agent routes (`@flue/sdk`) — admin-gated, **read/abort only** |
 | `POST /agents/ada/:id` | **405** — native prompt dispatch is refused; use `POST /sessions` |
 
@@ -283,21 +284,21 @@ Key facts:
   in. See "Model routing & auth". Opt out per-deploy with the optional
   `ANTHROPIC_API_KEY` input (talks to Anthropic directly).
 - **`knowledge.db: postgres`** → platform-managed Postgres (`POSTGRES_*`) stores
-  per-user GitHub OAuth tokens, the GitHub App creds, repo bindings, and the
-  server HMAC secret.
+  repo bindings and the server HMAC secret.
+- **`GITHUB_APP_*`** (optional inputs) → Ada's GitHub App. See "GitHub App".
 - **`PUBLIC_BASE_URL`** (optional env) → overrides the agent's public base URL,
   ahead of `ASTRO_EXTERNAL_AGENT_URL`. Needed only when the origin a browser
-  reaches Ada on isn't loopback and isn't the platform URL (ngrok, a LAN IP).
-  See "GitHub App callback URLs".
+  reaches Ada on isn't the platform URL (a local port mapping, ngrok, a LAN IP).
+  The GitHub App setup page builds every link it hands GitHub on it.
 - **`ADMIN_EMAILS`** (optional input) → comma-separated admin emails allowed to
-  provision the GitHub App from the web UI (matched against the ALB-verified
-  identity). Unset ⇒ any signed-in user may do the *initial* setup, then it locks.
+  open the GitHub App setup page (matched against the ALB-verified identity).
+  Unset ⇒ any signed-in user may. The SDK refuses to create a second app over an
+  existing one, so setup can't be redone by accident.
   It also governs cross-user session access (see "Who may touch which session"),
   so **set it in any multi-user deployment**: unset means every authorized user
   can read, drive and delete every other user's conversations.
-- **`GITHUB_APP_PUBLIC`** (optional input, default `false`) → provision the GitHub
-  App **private** (single-tenant). Set `true` for **multi-tenant** so any
-  teammate can install it on their own repos and connect via chat.
+- **`agent.jobs`** → Ada takes `code.pr` tasks on the agent mesh. See "Mesh
+  tasks".
 - The image bakes in **`git` + `gh`** — the toolchain the sandbox shells out to.
   There is no `claude` CLI to install and no `CLAUDE_CODE_VERSION` to pin.
 
@@ -321,7 +322,7 @@ npm test                                       # or: npm run test:ui
 |---|---|
 | `server-sse.spec.ts` | `Last-Event-ID` beats a stale `?lastEventId` query; `DELETE /sessions/:id` semantics |
 | `session-authz.spec.ts` | Whose session an authorized user may read/drive/delete; `/agents/ada/*` is gated; 404-vs-403 |
-| `github-connect.spec.ts` | `connect github` authorizes rather than opening a repo picker; guidance never asks users to grant repo access |
+| `github-app.spec.ts` | Repository operations use the GitHub App's installation token and bot identity; a repo the installation doesn't cover fails with how to install the app; the setup page admits admins only |
 | `thread-context.spec.ts` | A Slack mention reads the thread in; an empty first read is retried (bounded), capped, and degrades when unavailable |
 | `native-router.spec.ts` | Native prompt dispatch is refused; a context-less render still selects the sandbox |
 | `background-turn.spec.ts` | `POST /sessions` returns before the turn settles; a pre-dispatch failure still reports |
@@ -397,8 +398,8 @@ messaging sidecar.
 | `agent/app.ts` | The Hono route map: AG-UI routes, Flue's native routes, auth, setup. |
 | `agent/index.ts` | Standalone Node entry — `start()`s the runtime, then serves `app.ts`. |
 | `agent/messaging/adapter.ts` | `AgentAdapter` for the Astro messaging sidecar (web/Slack); directives + delegation to the runner. |
-| `agent/auth/*` | Per-user GitHub App OAuth, App-Manifest provisioning, signed chat connect links, ALB-identity resolution. |
-| `agent/store/*` | Postgres-backed store (GitHub tokens, App creds, repo bindings, server secret); in-memory fallback. |
+| `agent/auth/*` | The GitHub App (`github-app.ts`, over `@astropods/github-appsdk`), admin checks, signed watch links, ALB-identity resolution. |
+| `agent/store/*` | Postgres-backed store (repo bindings, server secret); in-memory fallback. |
 | `agent/transport/sse.ts` | AG-UI SSE framing + `Last-Event-ID` replay. |
 | `agent/telemetry/*` | Installs `@flue/opentelemetry` (content capture off) plus Ada's cost metric. |
 
@@ -605,7 +606,8 @@ work on owner/repo        (or: /work owner/repo)
 Ada clones it into that thread's workspace and reuses the checkout across turns
 (your work-in-progress is kept between messages — it is *not* reset). To work on
 a **different** repo, start a **new thread**. `whoami` shows the thread's bound
-repo and your GitHub connection.
+repo and the GitHub App's state. `work on` a repository the app isn't installed
+on replies with where to install it, and binds nothing.
 
 How it behaves under load:
 
@@ -619,7 +621,7 @@ How it behaves under load:
 ### Execution sandbox (isolation)
 
 The model's commands run in a **separate container** that holds none of the
-control plane's secrets — no database credentials, no GitHub App client secret,
+control plane's secrets — no database credentials, no GitHub App private key,
 no HMAC signing key, no model credential. A rogue `bash` therefore runs in a
 process with nothing worth taking in it.
 
@@ -719,7 +721,7 @@ is how `test/session-authz.spec.ts` exercises a deployment's rules.
 
 `ADA_SANDBOX=astro` with no `ASTRO_AUTHZ_TOKEN` does **not** fall back. Falling
 back would run the model's commands in the control-plane process, which holds
-the database credentials, the GitHub App secret and the HMAC signing key — a
+the database credentials, the GitHub App's private key and the HMAC signing key — a
 misconfiguration must not be able to turn the boundary off, so the turn fails
 instead. `ADA_SANDBOX=container` with no host injected refuses for the same
 reason.
@@ -882,7 +884,7 @@ closed:
 
 - File + shell verbs from `useSandbox()`: `read`, `write`, `edit`, `bash`,
   `grep`, `glob`.
-- `checkout_repo` from `useTool()`, only when the user has connected GitHub.
+- `checkout_repo` from `useTool()`, only when the GitHub App is installed.
 
 Nothing else is reachable. There is no skill discovery, no MCP server, no
 subagent — add them explicitly with `useSkill()`, `useMcpConnection()`, and
@@ -944,75 +946,83 @@ TEXT_MESSAGE_START/…/END  msg_3  "Done — retries is now 5."
 RUN_FINISHED
 ```
 
-## GitHub access: two grants, not one
+## GitHub App
 
-Worth stating plainly, because conflating them cost a user an afternoon.
+Ada works on GitHub as its own GitHub App, through
+[`@astropods/github-appsdk`](https://github.com/astropods/github-appsdk). Every
+clone, push, pull request and comment uses an installation token, and git
+commits are authored by the app's bot, so the work shows as `<slug>[bot]`
+rather than as the person who asked. Nobody connects a personal GitHub account.
 
-| | who does it | what it decides |
-|---|---|---|
-| **Installation** | an org owner, once per org | *which repositories* the App may touch |
-| **Authorization** | every person, once each | *who Ada acts as* — a user-to-server token |
+The app is installed on one account, `GITHUB_APP_OWNER`. Ada works on the
+repositories that installation covers, and nothing else: `work on` or
+`checkout_repo` on any other repository fails with a message naming who can
+install the app on it and where.
 
-A user token reaches the **intersection**: repos the installation covers and the
-user can see. So someone joining an org where the App is already installed needs
-only to authorize — `connect github` — and should never be shown a repo picker.
+### Set it up
 
-`/auth/github/login` therefore goes to GitHub's **user-authorization** endpoint
-by default. `?install=1` reaches the installation screen, for the cases that
-genuinely need it: the first install in an org, or adding personal repos.
+1. **Choose the account.** Set `GITHUB_APP_OWNER` to the organization (or set
+   `GITHUB_APP_OWNER_TYPE=user` for a personal account) the app is installed on.
+2. **Bring an app, or create one.**
+   - *Bring your own* (recommended: a redeploy or a lost disk never creates a
+     second app). Create a GitHub App on the owner with **Contents**, **Pull
+     requests** and **Issues** set to read and write, and **Actions** and
+     **Checks** set to read. It needs no webhook and no callback URL. Generate a
+     private key on its settings page, then set `GITHUB_APP_CLIENT_ID` and
+     `GITHUB_APP_PRIVATE_KEY` (a secret; literal `\n` escapes are accepted).
+   - *Create it from the setup page.* Leave both empty and set
+     `GITHUB_APP_STORE_KEY` (`openssl rand -base64 32`, a secret). After deploy,
+     an admin opens `/github-app` and clicks **Create the GitHub App**. GitHub
+     shows the manifest, named `GITHUB_APP_NAME` (default `ada-<owner>`), before
+     it creates the app.
+3. **Install it.** An owner of the account installs the app on the repositories
+   Ada should work on. The setup page links to the install screen, and
+   **Settings** in the web app lists the covered repositories with a link to
+   change them. GitHub has no API for this step.
 
-It used to be the other way round, on the reasoning that
-`request_oauth_on_install` makes an install authorize too. It does — but it
-asked every user to configure an installation, which most cannot do and none
-need. In an org where IT had already installed the App, the picker offered an
-installation the user had no rights to change and GitHub refused with **access
-denied**, on a step that was never necessary; choosing their personal account
-instead produced a token with no access to the org's repos, so the clone failed
-and Ada reported being unauthenticated. A loop with no exit for the person in it.
+`GITHUB_APP_STORE_KEY` encrypts the SDK's state (a created app's private key,
+the installation) in `/data/github-app/secrets.json` on the agent's disk. With
+brought credentials it's optional: without it the installation is looked up
+again after a restart. Lose the key and the file can't be read: delete it and
+set up again. Give each deployment its own key.
 
-Two smaller things fell out of the same report. A `403` on push is an **org
-owner's** problem, not the user's, so the prompt guidance now says that instead
-of telling them to reconnect and grant repo access — advice that sends them
-back into the picker they cannot use. And a chat-initiated connect no longer
-redirects to `/` on success: a Slack user has no reason to be authorized for the
-web UI, and bouncing them there served the themed 401 *after* the token was
-already stored, so a successful connection ended on a page saying access denied.
-They get their own confirmation page now.
+### Who opens the setup page
 
-## GitHub App callback URLs
+`/github-app` is gated by `mayAdminister` in `agent/app.ts`: a request the
+platform's grants allow, whose ALB-verified email is in `ADMIN_EMAILS`, or any
+allowed request when `ADMIN_EMAILS` is unset. The SDK calls that check on every
+setup route, GitHub's redirects included. Locally, with no deploy token, a
+caller with no identity is admin, as for every other admin route.
 
-Three things have to agree on the agent's public base URL, and if any two
-disagree the flow fails as a confusing **404**:
+### Moving from per-user OAuth
 
-1. the App manifest's `callback_urls` / `redirect_url`, registered with GitHub
-   **once, permanently**, at App-creation time;
-2. the `redirect_uri` on the authorize redirect *and* on the code exchange —
-   GitHub rejects the exchange if the two differ;
-3. the connect link handed to a chat user.
+Earlier versions acted as each user through a user-to-server token from
+`connect github`. That flow is gone: `connect github` now explains the app, and
+the `/auth/github/*` and `/api/setup/github/*` routes no longer exist. To keep
+the app an earlier version created, generate a private key on its settings page
+and bring it as above; add the Issues, Actions and Checks permissions there, and
+accept them on the installation. Stored user tokens in `github_tokens` are no
+longer read.
 
-`agent/auth/base-url.ts` is the single source of truth, resolving in order:
+### Limits
 
-1. `PUBLIC_BASE_URL`, then `ASTRO_EXTERNAL_AGENT_URL` — explicit config wins.
-2. The request's own `Host`, **but only for loopback hosts**.
-3. `http://localhost:${PORT ?? 8080}`.
+- **One owner per deployment.** The SDK mints tokens for one installation.
+  A repository on another account needs another deployment.
+- **Token lifetime.** GitHub issues installation tokens for an hour, and the SDK
+  renews one five minutes before it expires. A turn gets the current token when
+  it starts, so a turn that runs past the token's expiry loses GitHub access
+  until the next turn.
+- **Workflow files.** The app doesn't ask for the Workflows permission, so a
+  push that changes `.github/workflows/` is refused.
 
-Step 2 is what makes local setup work. Under `ast project start` the container
-sets `PORT=80` while the frontend is mapped to `8080` on your host, so deriving
-the base from `PORT` registered `http://localhost:80/...` and GitHub sent the
-browser to a port nothing was listening on.
+## Mesh tasks
 
-**Why `Host` is only trusted for loopback:** it's a client-controlled header,
-and building an OAuth `redirect_uri` from it is a known injection vector — an
-attacker who can send a request with a poisoned `Host` could have a victim's
-authorization code delivered to their own origin. Restricting it to
-`localhost`/`127.0.0.1`/`[::1]` fixes exactly the broken case (your browser
-talking to your own machine on a non-default port) and leaves every reachable
-deployment on explicit config. For a non-loopback dev origin, set
-`PUBLIC_BASE_URL`.
-
-> **If you already provisioned an App with a bad callback**, this fix can't
-> repair it — the URLs live on the GitHub App. Either edit them in the App's
-> settings on GitHub, or delete the App and run setup again.
+`astropods.yml` declares one job, `code.pr`, in `agent.jobs`. When Ada is
+deployed with the `mesh` adapter (chosen at deploy time: blueprint/v1 has no
+`agent.interfaces.adapters`), a room's observer sends a `code.pr` task as an
+ordinary conversation whose text is the task's title and description. Ada
+treats it like any request: it checks out the repository the prompt names and
+opens a pull request as the app.
 
 ## Durable conversations
 
@@ -1030,7 +1040,7 @@ the old `claudeSessionIds` map and the `--resume` flag it fed.
 The adapter owns its schema: seven `flue_`-prefixed tables created and
 version-checked by `migrate()`, which the runtime calls at startup. Nothing in
 this repo writes DDL for it. They share the platform Postgres with Ada's own
-`github_tokens` and `kv` tables — the prefixes don't collide, and both read
+`kv` table — the prefixes don't collide, and both read
 their connection settings from `agent/store/pg-config.ts` so a deployment can't
 end up with one connected and the other silently on a fallback.
 
@@ -1222,7 +1232,7 @@ agents.
 
 ## Next steps
 - Registry durability: cap/spool the event log, GC terminated sessions.
-- Harden auth: sign the `bridge_uid` cookie and encrypt GitHub tokens at rest.
+- Harden auth: sign the `bridge_uid` cookie.
 - Add a CI typecheck step (`tsc --noEmit` is clean as of the telemetry work) and
   AG-UI schema validation alongside the e2e workflow.
 - Consider a managed sandbox provider (E2B, Daytona, Modal) as an alternative

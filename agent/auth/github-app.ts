@@ -1,258 +1,348 @@
 /**
- * GitHub App user-to-server OAuth (per-user, interactive).
+ * Ada's GitHub identity: its own GitHub App, through @astropods/github-appsdk.
  *
- * Uses ONLY client_id/client_secret (the App private key is for installation
- * tokens, which we don't use). No `scope` param — the App's configured
- * permissions govern access, and the App must be INSTALLED on the target repos
- * for the resulting user token to reach them.
- *
- * Token lifetimes (with "Expire user authorization tokens" enabled): access
- * `ghu_` = 8h, refresh `ghr_` = 6mo. Refresh ROTATES both tokens and invalidates
- * the old pair — so getValidToken() persists the rotated record before returning.
- *
- * Credentials (client_id/client_secret) resolve via auth/app-config.ts — either
- * self-provisioned through the in-app setup flow (stored in the DB) or supplied
- * via env as a fallback. This module never reads those env vars directly.
+ * Every repository operation (clone, push, pull request, comment) uses an
+ * installation token, so the work shows as `<slug>[bot]`. The app is either
+ * brought as credentials (GITHUB_APP_CLIENT_ID + GITHUB_APP_PRIVATE_KEY) or
+ * created from the setup page at SETUP_PATH, and is installed on one account,
+ * GITHUB_APP_OWNER.
  */
 
-import type { GithubTokenRecord, Store } from "../store/store.ts";
-import { getAppCreds, type GithubAppCreds } from "./app-config.ts";
-import { callbackPath, resolveBaseUrl } from "./base-url.ts";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import {
+  NotReadyError,
+  createGitHubApp,
+  encryptedFileStore,
+  memorySecretStore,
+  type GitHubApp,
+  type OwnerType,
+  type Permission,
+} from "@astropods/github-appsdk";
+import type { RepoSpec } from "../session/repo.ts";
+import { resolveBaseUrl } from "./base-url.ts";
 
-const AUTHORIZE_URL = "https://github.com/login/oauth/authorize";
-const TOKEN_URL = "https://github.com/login/oauth/access_token";
-const USER_URL = "https://api.github.com/user";
-const INSTALLATIONS_URL = "https://api.github.com/user/installations";
-const REFRESH_BUFFER_MS = 5 * 60 * 1000; // refresh when <5 min of access-token life remains
+export const SETUP_PATH = "/github-app";
 
-function requireCreds(): GithubAppCreds {
-  const c = getAppCreds();
-  if (!c) throw new Error("GitHub App is not configured — an admin must run /setup-github in chat");
-  return c;
+export const APP_PERMISSIONS: Record<string, Permission> = {
+  contents: "write",
+  pull_requests: "write",
+  issues: "write",
+  actions: "read",
+  checks: "read",
+};
+
+const API_URL = "https://api.github.com";
+const WEB_URL = "https://github.com";
+const REPO_LIST_TTL_MS = 60_000;
+const MAX_REPO_PAGES = 10;
+
+export interface GitHubAppConfig {
+  owner: string;
+  ownerType: OwnerType;
+  credentials?: { clientId: string; privateKey: string; clientSecret?: string };
+  storeKey?: string;
+  storeFile: string;
+  publicUrl: string;
+  appName: string;
 }
 
 /**
- * The OAuth callback URL. `baseUrl` should come from `resolveBaseUrl(request)`
- * so a local run uses the port the browser actually reached us on; omitting it
- * falls back to config/localhost (the only option off a request, e.g. chat).
+ * The app's configuration from env, `null` when GitHub is off, or an `error`
+ * naming what to set.
  */
-export function callbackUrl(baseUrl?: string): string {
-  return callbackPath(baseUrl ?? resolveBaseUrl());
-}
-
-/**
- * The authorize URL to redirect the user to. `state` is a CSRF nonce.
- *
- * The `redirect_uri` here MUST be byte-identical to the one `exchangeCode()`
- * sends later, and must be one of the App's registered `callback_urls` — hence
- * both taking the same resolved `baseUrl`.
- */
-export function authorizeUrl(state: string, baseUrl?: string): string {
-  const params = new URLSearchParams({
-    client_id: requireCreds().clientId,
-    redirect_uri: callbackUrl(baseUrl),
-    state,
-    // no `scope` — GitHub Apps use configured permissions
-  });
-  return `${AUTHORIZE_URL}?${params.toString()}`;
-}
-
-interface TokenResponse {
-  access_token?: string;
-  expires_in?: number;
-  refresh_token?: string;
-  refresh_token_expires_in?: number;
-  token_type?: string;
-  error?: string;
-  error_description?: string;
-}
-
-async function postToken(
-  body: Record<string, string>,
-  fetchImpl: typeof fetch,
-): Promise<GithubTokenRecord> {
-  const res = await fetchImpl(TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-    body: new URLSearchParams(body).toString(),
-  });
-  const data = (await res.json()) as TokenResponse;
-  if (!res.ok || !data.access_token) {
-    throw new Error(`GitHub token request failed (${res.status}): ${data.error_description ?? data.error ?? "no access_token"}`);
+export function readGitHubAppConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): GitHubAppConfig | { error: string } | null {
+  const owner = env.GITHUB_APP_OWNER?.trim();
+  if (!owner) return null;
+  const clientId = env.GITHUB_APP_CLIENT_ID?.trim();
+  const privateKey = env.GITHUB_APP_PRIVATE_KEY?.trim();
+  if (Boolean(clientId) !== Boolean(privateKey)) {
+    return { error: "set both GITHUB_APP_CLIENT_ID and GITHUB_APP_PRIVATE_KEY to bring an app, or neither to create one" };
   }
-  const now = Date.now();
+  const storeKey = env.GITHUB_APP_STORE_KEY?.trim() || undefined;
+  if (!clientId && !storeKey) {
+    return { error: "creating an app from the setup page needs GITHUB_APP_STORE_KEY, so the app survives a restart" };
+  }
   return {
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token ?? null,
-    expiresAt: data.expires_in ? now + data.expires_in * 1000 : null,
-    refreshTokenExpiresAt: data.refresh_token_expires_in ? now + data.refresh_token_expires_in * 1000 : null,
-    githubLogin: null,
-    githubUserId: null,
-    updatedAt: now,
+    owner,
+    ownerType: env.GITHUB_APP_OWNER_TYPE?.trim().toLowerCase() === "user" ? "user" : "organization",
+    credentials:
+      clientId && privateKey
+        ? { clientId, privateKey, clientSecret: env.GITHUB_APP_CLIENT_SECRET?.trim() || undefined }
+        : undefined,
+    storeKey,
+    storeFile: join(env.WORKSPACE_ROOT || tmpdir(), "github-app", "secrets.json"),
+    publicUrl: resolveBaseUrl(undefined, env),
+    appName: env.GITHUB_APP_NAME?.trim() || `ada-${owner}`.toLowerCase(),
   };
 }
 
-/**
- * Exchange an authorization code for a user token record (+ user identity).
- *
- * `baseUrl` must be the SAME value `authorizeUrl()` used — GitHub compares the
- * two `redirect_uri`s and rejects the exchange if they differ.
- */
-export async function exchangeCode(
-  code: string,
-  baseUrl?: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<GithubTokenRecord> {
-  const c = requireCreds();
-  const rec = await postToken(
-    { client_id: c.clientId, client_secret: c.clientSecret, code, redirect_uri: callbackUrl(baseUrl) },
-    fetchImpl,
-  );
-  return attachUser(rec, fetchImpl);
+/** A repository the app can't reach. The message tells the user how to fix it. */
+export class RepoNotInstalledError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RepoNotInstalledError";
+  }
 }
 
-export async function refresh(
-  refreshToken: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<GithubTokenRecord> {
-  const c = requireCreds();
-  return postToken(
-    { client_id: c.clientId, client_secret: c.clientSecret, grant_type: "refresh_token", refresh_token: refreshToken },
-    fetchImpl,
-  );
+export interface GitIdentity {
+  name: string;
+  email: string;
 }
 
-/** Authenticated GET against the GitHub REST API with a user access token. */
-function ghGet(url: string, token: string, fetchImpl: typeof fetch): Promise<Response> {
-  return fetchImpl(url, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/vnd.github+json",
-      "User-Agent": "ada",
+export interface AppSummary {
+  owner: string;
+  slug?: string;
+  installUrl: string;
+  setupUrl: string;
+}
+
+/** What a turn needs to work on GitHub as the app. */
+export interface TurnGitHub {
+  token?: string;
+  gitIdentity?: GitIdentity;
+  app?: AppSummary;
+}
+
+export interface AppStatusSummary extends AppSummary {
+  /** `none` until the app exists: brought as credentials, or created from the setup page. */
+  source: "provided" | "created" | "none";
+  ready: boolean;
+  installationId?: number;
+  /** The installation's settings on GitHub, where an owner adds or removes repositories. */
+  manageUrl?: string;
+  error?: string;
+}
+
+export interface InstallationRepos {
+  selection: string | null;
+  repos: string[];
+  total: number;
+}
+
+export interface AdaGitHubApp {
+  readonly owner: string;
+  readonly sdk: GitHubApp;
+  handle(req: Request): Promise<Response | null>;
+  status(): Promise<AppStatusSummary>;
+  /** Token and identity for a turn, with the bound repository checked first. */
+  forTurn(repo?: RepoSpec): Promise<TurnGitHub>;
+  /** The installation token, once the app covers `spec`. */
+  tokenFor(spec: RepoSpec): Promise<string>;
+  repositories(): Promise<InstallationRepos>;
+}
+
+export interface GitHubAppDeps {
+  authorize: (req: Request) => boolean | Promise<boolean>;
+  fetch?: typeof fetch;
+  now?: () => number;
+}
+
+export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps): AdaGitHubApp {
+  const fetchImpl = deps.fetch ?? fetch;
+  const now = deps.now ?? Date.now;
+  const sdk = createGitHubApp({
+    owner: config.owner,
+    ownerType: config.ownerType,
+    credentials: config.credentials,
+    manifest: {
+      name: config.appName,
+      description: "Ada, a coding agent that opens pull requests.",
+      permissions: APP_PERMISSIONS,
     },
+    store: config.storeKey
+      ? encryptedFileStore({ file: config.storeFile, key: config.storeKey })
+      : memorySecretStore(),
+    publicUrl: config.publicUrl,
+    authorize: deps.authorize,
+    basePath: SETUP_PATH,
+    fetch: fetchImpl,
+    now,
   });
-}
 
-async function attachUser(rec: GithubTokenRecord, fetchImpl: typeof fetch): Promise<GithubTokenRecord> {
-  try {
-    const res = await ghGet(USER_URL, rec.accessToken, fetchImpl);
-    if (res.ok) {
-      const u = (await res.json()) as { login?: string; id?: number };
-      rec.githubLogin = u.login ?? null;
-      rec.githubUserId = u.id ?? null;
-    }
-  } catch {
-    /* best-effort identity enrichment */
+  const setupUrl = `${config.publicUrl}${SETUP_PATH}`;
+  const sameOwner = (login: string) => login.toLowerCase() === config.owner.toLowerCase();
+
+  let slug: string | undefined;
+  let gitIdentity: GitIdentity | undefined;
+  let repoCache: { at: number; list: InstallationRepos } | null = null;
+
+  const installUrl = () => (slug ? `${WEB_URL}/apps/${slug}/installations/new` : setupUrl);
+  const summary = (): AppSummary => ({ owner: config.owner, slug, installUrl: installUrl(), setupUrl });
+
+  async function status(): Promise<AppStatusSummary> {
+    const s = await sdk.status();
+    if (s.slug) slug = s.slug;
+    const manageUrl =
+      s.installationId == null
+        ? undefined
+        : config.ownerType === "organization"
+          ? `${WEB_URL}/organizations/${config.owner}/settings/installations/${s.installationId}`
+          : `${WEB_URL}/settings/installations/${s.installationId}`;
+    return {
+      ...summary(),
+      source: s.source,
+      ready: s.ready,
+      installationId: s.installationId,
+      manageUrl,
+      error: s.error,
+    };
   }
-  return rec;
-}
 
-/**
- * Return a currently-valid access token for the user, refreshing (and
- * persisting the rotated tokens) when the access token is expiring. Returns
- * null if the user hasn't connected, or the refresh token is gone/expired
- * (caller should prompt a reconnect).
- */
-export async function getValidToken(
-  store: Store,
-  userKey: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<string | null> {
-  const rec = await store.getGithubToken(userKey);
-  if (!rec) return null;
-
-  const expiring = rec.expiresAt != null && rec.expiresAt - Date.now() < REFRESH_BUFFER_MS;
-  if (!expiring) return rec.accessToken;
-  if (!rec.refreshToken) return rec.accessToken; // App configured non-expiring
-  if (rec.refreshTokenExpiresAt != null && rec.refreshTokenExpiresAt < Date.now()) return null; // must reconnect
-
-  const refreshed = await refresh(rec.refreshToken, fetchImpl);
-  refreshed.githubLogin = rec.githubLogin;
-  refreshed.githubUserId = rec.githubUserId;
-  // Persist the rotated pair BEFORE returning — the old refresh token is now dead.
-  await store.putGithubToken(userKey, refreshed);
-  return refreshed.accessToken;
-}
-
-/**
- * A GitHub App installation the connected user can access, plus the repos that
- * installation grants — what the Settings panel shows as "connected repos".
- */
-export interface ConnectedInstallation {
-  installationId: number;
-  account: string | null; // org/user login the App is installed on
-  targetType: string | null; // "User" | "Organization"
-  repositorySelection: string | null; // "all" | "selected"
-  repos: string[]; // ["owner/name", ...]
-  totalRepos: number; // GitHub's total_count (may exceed repos.length — see cap below)
-  manageUrl: string; // GitHub settings page to add/remove repos for this installation
-}
-
-interface InstallationsResponse {
-  installations?: Array<{
-    id: number;
-    account?: { login?: string } | null;
-    target_type?: string;
-    repository_selection?: string;
-  }>;
-}
-
-interface ReposResponse {
-  total_count?: number;
-  repositories?: Array<{ full_name?: string }>;
-}
-
-/**
- * List the App installations the connected user can access and the repos each
- * grants. Uses the stored user-to-server token (getValidToken handles refresh)
- * against GET /user/installations + /user/installations/{id}/repositories — no
- * App private key needed. Returns [] when the user hasn't connected.
- *
- * Only the first page (100) of installations and of each installation's repos
- * is fetched — ample here, and `totalRepos` lets the UI flag any truncation.
- * Best-effort: a non-OK response skips that installation rather than throwing,
- * mirroring attachUser's tolerant enrichment.
- */
-export async function listConnectedRepos(
-  store: Store,
-  userKey: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<ConnectedInstallation[]> {
-  const token = await getValidToken(store, userKey, fetchImpl);
-  if (!token) return [];
-
-  const res = await ghGet(`${INSTALLATIONS_URL}?per_page=100`, token, fetchImpl);
-  if (!res.ok) return [];
-  const data = (await res.json()) as InstallationsResponse;
-
-  const out: ConnectedInstallation[] = [];
-  for (const inst of data.installations ?? []) {
-    const account = inst.account?.login ?? null;
-    const targetType = inst.target_type ?? null;
-    let repos: string[] = [];
-    let totalRepos = 0;
-    try {
-      const rr = await ghGet(`${INSTALLATIONS_URL}/${inst.id}/repositories?per_page=100`, token, fetchImpl);
-      if (rr.ok) {
-        const rd = (await rr.json()) as ReposResponse;
-        repos = (rd.repositories ?? []).map((r) => r.full_name).filter((n): n is string => Boolean(n));
-        totalRepos = rd.total_count ?? repos.length;
-      }
-    } catch {
-      /* best-effort: leave repos empty for this installation */
-    }
-    out.push({
-      installationId: inst.id,
-      account,
-      targetType,
-      repositorySelection: inst.repository_selection ?? null,
-      repos,
-      totalRepos,
-      manageUrl:
-        targetType === "Organization" && account
-          ? `https://github.com/organizations/${account}/settings/installations/${inst.id}`
-          : `https://github.com/settings/installations/${inst.id}`,
+  async function ghGet<T>(path: string, token: string): Promise<T> {
+    const res = await fetchImpl(`${API_URL}${path}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "ada",
+      },
+      signal: AbortSignal.timeout(15_000),
     });
+    if (!res.ok) throw new Error(`GitHub ${path}: HTTP ${res.status}`);
+    return (await res.json()) as T;
   }
-  return out;
+
+  async function listRepos(token: string): Promise<InstallationRepos> {
+    const repos: string[] = [];
+    let total = 0;
+    let selection: string | null = null;
+    for (let page = 1; page <= MAX_REPO_PAGES; page++) {
+      const body = await ghGet<{
+        total_count?: number;
+        repository_selection?: string;
+        repositories?: Array<{ full_name?: string }>;
+      }>(`/installation/repositories?per_page=100&page=${page}`, token);
+      total = body.total_count ?? total;
+      selection = body.repository_selection ?? selection;
+      const batch = (body.repositories ?? []).map((r) => r.full_name).filter((n): n is string => Boolean(n));
+      repos.push(...batch);
+      if (batch.length < 100 || repos.length >= total) break;
+    }
+    return { selection, repos, total };
+  }
+
+  async function coveredRepos(token: string, fresh: boolean): Promise<InstallationRepos> {
+    if (!fresh && repoCache && now() - repoCache.at < REPO_LIST_TTL_MS) return repoCache.list;
+    const list = await listRepos(token);
+    repoCache = { at: now(), list };
+    return list;
+  }
+
+  async function installationToken(): Promise<string> {
+    try {
+      return await sdk.token();
+    } catch (err) {
+      if (err instanceof NotReadyError) {
+        throw new RepoNotInstalledError(
+          `Ada's GitHub App isn't installed on ${config.owner} yet. An admin finishes setup at ${setupUrl}.`,
+        );
+      }
+      throw err;
+    }
+  }
+
+  async function tokenFor(spec: RepoSpec): Promise<string> {
+    const name = `${spec.owner}/${spec.repo}`;
+    if (!sameOwner(spec.owner)) {
+      throw new RepoNotInstalledError(
+        `Ada works on GitHub as its own app, which is installed on ${config.owner} only, so it can't work on ${name}. ` +
+          `Use a repository in ${config.owner}, or deploy an Ada whose GITHUB_APP_OWNER is ${spec.owner}.`,
+      );
+    }
+    const token = await installationToken();
+    if (!slug) await status().catch(() => undefined);
+    const covers = (list: InstallationRepos) => list.repos.some((r) => r.toLowerCase() === name.toLowerCase());
+    if (covers(await coveredRepos(token, false)) || covers(await coveredRepos(token, true))) return token;
+    throw new RepoNotInstalledError(
+      `Ada's GitHub App${slug ? ` (${slug})` : ""} isn't installed on ${name}. ` +
+        `An owner of ${config.owner} can add the repository at ${installUrl()}, then ask again.`,
+    );
+  }
+
+  async function identity(token: string): Promise<GitIdentity | undefined> {
+    if (gitIdentity) return gitIdentity;
+    if (!slug) await status().catch(() => undefined);
+    if (!slug) return undefined;
+    try {
+      const bot = await ghGet<{ id: number }>(`/users/${encodeURIComponent(`${slug}[bot]`)}`, token);
+      gitIdentity = { name: `${slug}[bot]`, email: `${bot.id}+${slug}[bot]@users.noreply.github.com` };
+    } catch (err) {
+      console.warn(`[github] bot identity lookup failed: ${(err as Error).message}`);
+    }
+    return gitIdentity;
+  }
+
+  async function forTurn(repo?: RepoSpec): Promise<TurnGitHub> {
+    if (repo) {
+      const token = await tokenFor(repo);
+      return { token, gitIdentity: await identity(token), app: summary() };
+    }
+    let token: string;
+    try {
+      token = await sdk.token();
+    } catch (err) {
+      if (!(err instanceof NotReadyError)) {
+        console.warn(`[github] installation token failed: ${(err as Error).message}`);
+      }
+      return { app: summary() };
+    }
+    return { token, gitIdentity: await identity(token), app: summary() };
+  }
+
+  async function repositories(): Promise<InstallationRepos> {
+    return coveredRepos(await installationToken(), true);
+  }
+
+  return {
+    owner: config.owner,
+    sdk,
+    handle: (req) => sdk.handle(req),
+    status,
+    forTurn,
+    tokenFor,
+    repositories,
+  };
+}
+
+let current: AdaGitHubApp | null = null;
+let configError: string | null = null;
+
+/** Builds the app from env at boot. Returns a line for the startup log. */
+export function configureGitHubApp(deps: GitHubAppDeps, env: NodeJS.ProcessEnv = process.env): string {
+  current = null;
+  configError = null;
+  const config = readGitHubAppConfig(env);
+  if (!config) return "off, GITHUB_APP_OWNER is not set";
+  if ("error" in config) {
+    configError = config.error;
+    return `off, ${config.error}`;
+  }
+  try {
+    current = createAdaGitHubApp(config, deps);
+  } catch (err) {
+    configError = (err as Error).message;
+    return `off, ${configError}`;
+  }
+  const source = config.credentials ? "brought credentials" : `setup page at ${config.publicUrl}${SETUP_PATH}`;
+  return `GitHub App on ${config.owner} (${source})`;
+}
+
+export function getGitHubApp(): AdaGitHubApp | null {
+  return current;
+}
+
+export function setGitHubApp(app: AdaGitHubApp | null): void {
+  current = app;
+}
+
+export function githubConfigured(): boolean {
+  return current != null;
+}
+
+/** Why GitHub is off when its env is set but incomplete. */
+export function githubConfigError(): string | null {
+  return configError;
 }

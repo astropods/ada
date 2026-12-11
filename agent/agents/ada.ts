@@ -14,9 +14,9 @@
  *
  * The render is DYNAMIC, which is the point of the hooks API: the GitHub
  * guidance text and the `checkout_repo` tool appear or disappear based on
- * whether the App is provisioned and this user has connected. The model is told
- * about the change as a signal, so a mid-conversation `connect github` upgrades
- * the agent's capabilities without restarting the session.
+ * whether the GitHub App is configured and installed. The model is told about
+ * the change as a signal, so an installation mid-conversation upgrades the
+ * agent's capabilities without restarting the session.
  *
  * Per-instance context (workspace cwd, sandbox env, GitHub state) is read from
  * the process-local table in session-env.ts — deliberately NOT `useInitialData`
@@ -108,8 +108,8 @@ export function Ada({ id }: AgentProps) {
   // most one conversation's checkout. LOCAL otherwise, which keeps
   // `node agent/index.ts` and `flue run` working with no configuration.
   //
-  // Either way the env is scrubbed to an allowlist plus — only when the user
-  // has connected — their GH_TOKEN, so `bash` → `env` cannot read the
+  // Either way the env is scrubbed to an allowlist plus, when the GitHub App
+  // is installed, its installation token, so `bash` → `env` cannot read the
   // container's AWS/database/gateway credentials.
   // No `cwd` option on either remote factory: each resolves the sandbox's own
   // absolute workspace path and roots the sandbox there. Passing a second,
@@ -128,12 +128,13 @@ export function Ada({ id }: AgentProps) {
   }
 
   // Tell the model how GitHub auth works here, so that asked to "auth to
-  // github" it guides the user through Ada's App flow instead of improvising
-  // `gh auth login` or asking for a pasted PAT.
+  // github" it explains the App instead of improvising `gh auth login` or
+  // asking for a pasted PAT.
   useInstruction(
     githubPromptGuidance({
       configured: env.githubConfigured,
       connected: env.githubConnected,
+      app: env.githubApp,
     }),
   );
 

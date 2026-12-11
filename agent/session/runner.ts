@@ -46,8 +46,7 @@ import {
   type UploadInput,
 } from "./uploads.ts";
 import { resolveModel, sandboxEnv } from "../config/model.ts";
-import { githubConfigured } from "../auth/app-config.ts";
-import { getValidToken } from "../auth/github-app.ts";
+import { getGitHubApp, type TurnGitHub } from "../auth/github-app.ts";
 import { runLimiter } from "../concurrency.ts";
 import {
   addTurnUsage,
@@ -69,7 +68,7 @@ export interface TurnOpts {
   prompt: string;
   /** Files the user attached to this turn, unrouted. */
   uploads?: UploadInput[];
-  /** Key the GitHub token is stored under (resolved platform id, or bridge_uid). */
+  /** The caller: resolved platform id, or bridge_uid in local dev. Owns the session. */
   userKey: string;
   /** Resolved platform id for tracing (undefined in local dev → "anonymous"). */
   userId?: string;
@@ -345,10 +344,10 @@ export class SessionRunner {
 
   private async runTurnInner(instanceId: string, opts: TurnOpts, hooks?: TurnHooks): Promise<void> {
     const cwd = await this.workspaceFor(instanceId);
-    const configured = githubConfigured();
-    const githubToken = configured
-      ? ((await getValidToken(this.store, opts.userKey)) ?? undefined)
-      : undefined;
+    const githubApp = getGitHubApp();
+    const github: TurnGitHub = githubApp ? await githubApp.forTurn(opts.repo) : {};
+    const githubToken = github.token;
+    const gitIdentity = github.gitIdentity;
 
     // Clone the bound repo (if any) before the model sees the workspace, so the
     // checkout is simply "already there" rather than a first-turn tool call.
@@ -376,7 +375,7 @@ export class SessionRunner {
         );
       }
       const token = process.env.SANDBOX_TOKEN;
-      const env = sandboxEnv({ githubToken });
+      const env = sandboxEnv({ githubToken, gitIdentity });
 
       // On first need only: a turn with no repo and no uploads never touches it.
       let driver: SandboxDriver | undefined;
@@ -438,9 +437,10 @@ export class SessionRunner {
       surface: this.registry.kind(instanceId) ?? "browser",
       cwd: sandboxCwd,
       remote,
-      sandboxEnv: sandboxEnv({ githubToken }),
-      githubConfigured: configured,
+      sandboxEnv: sandboxEnv({ githubToken, gitIdentity }),
+      githubConfigured: githubApp != null,
       githubConnected: Boolean(githubToken),
+      githubApp: github.app,
       repo: opts.repo,
       userId: opts.userId,
     });

@@ -34,11 +34,11 @@ import { parseRepoSpec, type RepoSpec } from "../session/repo.ts";
 import type { SessionRunner } from "../session/runner.ts";
 import { checkUploadLimits } from "../session/uploads.ts";
 import type { Store } from "../store/store.ts";
-import { githubConfigured } from "../auth/app-config.ts";
-import { getServerSecret, buildConnectUrl, buildWatchUrl } from "../auth/connect.ts";
+import { getGitHubApp, githubConfigError, RepoNotInstalledError, SETUP_PATH } from "../auth/github-app.ts";
+import { resolveBaseUrl } from "../auth/base-url.ts";
+import { getServerSecret, buildWatchUrl } from "../auth/connect.ts";
 import { readAttachments } from "./attachments.ts";
 
-const HINT_NS = "gh_connect_hint"; // conversationId -> "1" once the connect hint has been shown
 const REPO_NS = "conv_repo"; // conversationId -> { owner, repo } bound to this thread
 const THREAD_CTX_NS = "conv_thread_ctx"; // conversationId -> {done} | {attempts}
 
@@ -157,15 +157,37 @@ function hasUsableTimestamp(m: ThreadMessageLike): boolean {
 
 type ThreadMessageLike = { timestamp?: { seconds?: string | number; nanos?: number } };
 
-/**
- * Whether the conversation is private: a Slack DM, or a non-platform web/
- * playground session (no platformContext, inherently 1:1). Connect links must
- * only be handed out here — in a shared channel anyone could click one within
- * its TTL and bind their own GitHub to this user's identity.
- */
-function isPrivate(options: StreamOptions): boolean {
-  const ctx = options.platformContext as { eventKind?: string } | undefined;
-  return !ctx || ctx.eventKind === "EVENT_KIND_DM";
+/** Why the app can't work on `spec`, or null when it can or GitHub can't say. */
+async function repoRefusal(spec: RepoSpec): Promise<string | null> {
+  const github = getGitHubApp();
+  if (!github) return null;
+  try {
+    await github.tokenFor(spec);
+    return null;
+  } catch (err) {
+    return err instanceof RepoNotInstalledError ? err.message : null;
+  }
+}
+
+/** One line on the GitHub App's state, for `whoami` and `connect github`. */
+async function githubSummary(): Promise<string> {
+  const github = getGitHubApp();
+  if (!github) {
+    const why = githubConfigError();
+    return why ? `not set up (${why})` : "not set up on this agent";
+  }
+  try {
+    const s = await github.status();
+    if (!s.ready) {
+      return s.source === "none"
+        ? `no GitHub App yet, an admin creates it at ${s.setupUrl}`
+        : `the app isn't installed on ${s.owner} yet, an admin finishes setup at ${s.setupUrl}`;
+    }
+    const bot = s.slug ? `${s.slug}[bot]` : "the app";
+    return `working as ${bot} on ${s.owner}. To add a repository, an owner of ${s.owner} installs the app on it at ${s.installUrl}`;
+  } catch (err) {
+    return `couldn't reach GitHub (${(err as Error).message})`;
+  }
 }
 
 /** A status line from a narration message: its first sentence, bounded. */
@@ -212,13 +234,8 @@ export class AdaMessagingAdapter implements AgentAdapter {
     };
 
     if (directive.kind === "whoami") {
-      const rec = githubConfigured() ? await this.store.getGithubToken(options.userId) : null;
       const bound = await this.boundRepo(options.conversationId);
-      const gh = !githubConfigured()
-        ? "not set up on this agent"
-        : rec
-          ? `connected as ${rec.githubLogin ?? "your account"}`
-          : "not connected — send `connect github` to connect";
+      const gh = await githubSummary();
       reply(
         `Your messaging identity:\n` +
           `• userId: \`${options.userId}\`\n` +
@@ -230,8 +247,8 @@ export class AdaMessagingAdapter implements AgentAdapter {
 
     if (directive.kind === "setup") {
       reply(
-        `GitHub App setup moved to the web UI. Open the app and click "Set up GitHub App". ` +
-          `Chat can't run setup — it needs your signed-in web identity, which isn't available here.`,
+        `An admin sets up my GitHub App in the web app, at ${resolveBaseUrl()}${SETUP_PATH}. ` +
+          `Chat can't run setup, because it needs your signed-in web identity.`,
       );
       return;
     }
@@ -253,6 +270,11 @@ export class AdaMessagingAdapter implements AgentAdapter {
         );
         return;
       }
+      const refusal = await repoRefusal(spec);
+      if (refusal) {
+        reply(refusal);
+        return;
+      }
       // Record the binding; the runner clones it on the next turn (and reports
       // a clone failure there, where it can be surfaced with the turn).
       await this.store.kvPut(REPO_NS, options.conversationId, spec);
@@ -263,23 +285,9 @@ export class AdaMessagingAdapter implements AgentAdapter {
       return;
     }
 
-    // connect — DM-only: the link binds to your identity, so a channel would leak it.
-    if (!isPrivate(options)) {
-      reply("Please DM me to connect GitHub — a link posted in a channel would be visible to everyone here.");
-      return;
-    }
-    if (!githubConfigured()) {
-      reply(
-        "GitHub isn't set up on this agent yet. An admin has to set up the GitHub App once — in the web app, " +
-          'open Settings → "Set up GitHub App" (it needs your signed-in web identity, so it can\'t be done from ' +
-          "chat). After that, send `connect github` here and I'll give you a link to connect your account.",
-      );
-      return;
-    }
-    const secret = await getServerSecret(this.store);
     reply(
-      `Open this link to install me on the repositories you want me to work with — you pick the repos, and it ` +
-        `connects your GitHub in the same step (expires in 10 min):\n${buildConnectUrl(options.userId, secret)}`,
+      `There's nothing to connect: I work on GitHub as my own app, so commits and pull requests show as the app, ` +
+        `not as you. GitHub: ${await githubSummary()}.`,
     );
   }
 
@@ -293,8 +301,8 @@ export class AdaMessagingAdapter implements AgentAdapter {
    * mention itself is a pronoun. Without the thread, Ada has to ask what "this"
    * is, which is exactly the friction the mention was meant to avoid.
    *
-   * ONCE PER SETTLED TURN, recorded durably in the store like the connect hint
-   * and the repo binding. A Slack thread IS a Flue instance, so once a turn
+   * ONCE PER SETTLED TURN, recorded durably in the store like the repo
+   * binding. A Slack thread IS a Flue instance, so once a turn
    * carrying the block has finished, the conversation history already has it;
    * re-reading it every turn would resend the same messages and spend the budget
    * twice. The trade is that humans talking to each other in the thread BETWEEN
@@ -469,16 +477,6 @@ export class AdaMessagingAdapter implements AgentAdapter {
 
     const repo = await this.boundRepo(options.conversationId);
 
-    // GitHub is available but this user hasn't connected: show a one-time hint.
-    let hintUrl: string | null = null;
-    if (
-      githubConfigured() &&
-      !(await this.store.getGithubToken(options.userId)) &&
-      !(await this.store.kvGet(HINT_NS, options.conversationId))
-    ) {
-      hintUrl = buildConnectUrl(options.userId, await getServerSecret(this.store));
-    }
-
     // The thread read is only spent once the turn it fed has actually settled;
     // awaited before `stream` returns so the next message in the thread sees it.
     let threadContextCommitted: Promise<void> | undefined;
@@ -508,12 +506,6 @@ export class AdaMessagingAdapter implements AgentAdapter {
       if (message.trim()) reply = message;
       if (reply.trim()) hooks.onChunk(reply);
       commitThreadContext();
-      if (hintUrl) {
-        hooks.onChunk(
-          `\n\n---\n💡 Tip: install me on your GitHub repos so I can read, push, and open PRs — ${hintUrl}`,
-        );
-        void this.store.kvPut(HINT_NS, options.conversationId, "1");
-      }
       hooks.onFinish();
     };
     const fail = (err: Error) => {

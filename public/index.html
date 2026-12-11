@@ -169,10 +169,6 @@
   .sess-del:hover { color:var(--err); }
   .sess-item .label { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .sess-item .meta { display:block; color:var(--muted); font-size:11px; margin-top:2px; }
-  #toast { position:fixed; top:16px; left:50%; transform:translateX(-50%); z-index:20;
-    background:var(--panel); border:1px solid var(--ok); color:var(--fg); border-radius:8px;
-    padding:8px 14px; box-shadow:0 8px 28px rgba(0,0,0,.45); transition:opacity .3s; }
-  #toast[hidden] { display:none; }
 </style>
 </head>
 <body>
@@ -203,7 +199,6 @@
   </button>
 </header>
 
-<div id="toast" hidden></div>
 
 <div id="settings-panel" hidden>
   <button id="settings-close" title="Close">✕</button>
@@ -256,22 +251,8 @@ const renderedSeqs = new Set();
 // Reveal it with ?debug — e.g. http://localhost:8080/?debug
 if (new URLSearchParams(location.search).has("debug")) document.body.classList.add("debug");
 
-// GitHub connection state + Connect / Set-up actions now live in the Settings
-// panel (the gear button) — see showSettings().
-
-// Just returned from the GitHub connect flow (server redirects here with the
-// hint). Flash a brief confirmation, then strip the param so a reload/back
-// doesn't re-show it. The Settings panel reflects the connected state on open.
-if (new URLSearchParams(location.search).get("github") === "connected") {
-  const t = $("toast");
-  t.textContent = "✓ GitHub connected";
-  t.hidden = false;
-  setTimeout(() => { t.hidden = true; }, 4000);
-  history.replaceState(null, "", location.pathname);
-}
-
-// Settings panel (gear button): shows the caller's identity and — depending on
-// GitHub state — a link to set up or connect GitHub. Everything from /api/whoami.
+// Settings panel (gear button): shows the caller's identity, the GitHub App's
+// state, and a link to its setup page for admins. Everything from /api/whoami.
 function row(dl, term, value, cls){
   const dt = document.createElement("dt"); dt.textContent = term;
   const dd = document.createElement("dd"); dd.textContent = value; if (cls) dd.classList.add(cls);
@@ -284,9 +265,8 @@ function actionLink(container, label, href, external){
   if (external){ a.target = "_blank"; a.rel = "noopener"; }
   container.appendChild(a);
 }
-// Fetch the connected repos/installations and render them under the github row,
-// plus a per-installation "Manage on GitHub" link (or an "Add a repository" link
-// when connected but not installed anywhere). Best-effort: a failure just omits
+// Fetch the repositories the app's installation covers and render them under the
+// github row, plus a "Manage on GitHub" link. Best-effort: a failure just omits
 // the list rather than breaking the panel.
 async function renderRepos(dl, actions){
   const gh = await (await fetch("/api/github/repos")).json();
@@ -325,16 +305,10 @@ async function showSettings(){
     // otherwise "admin: no" is misleading (there's no admin concept in play).
     if (w.adminConfigured) row(dl, "admin", w.admin ? "yes" : "no", w.admin ? "ok" : null);
     row(dl, "github", w.github, w.githubConnected ? "ok" : "warn");
-    // GitHub action, chosen by state: set up the App (not configured + caller may
-    // provision), else connect the user's GitHub (configured but not connected).
-    if (!w.githubConfigured){
-      if (w.canSetup) actionLink(actions, "Set up GitHub App", "/api/setup/github/start");
-    } else if (!w.githubConnected){
-      actionLink(actions, "Connect GitHub", "/auth/github/login");
-    } else {
-      // Connected: list the repos the App reaches + a link to add/remove them.
+    if (w.githubConnected){
       try { await renderRepos(dl, actions); } catch { /* omit list on failure */ }
     }
+    if (w.canSetup) actionLink(actions, w.githubConnected ? "GitHub App setup" : "Set up GitHub App", w.setupUrl);
   } catch { row(dl, "error", "could not load settings", "warn"); }
 }
 $("settings-btn").addEventListener("click", () => {
@@ -431,7 +405,7 @@ const WELCOME_HTML =
   + '╚═╝  ╚═╝╚═════╝ ╚═╝  ╚═╝'
   + '</pre>'
   + '<p class="tagline">A coding agent you converse with — on Slack, web chat, or right here.</p>'
-  + '<p class="hint">Try <code>work on owner/repo</code> to start a task, or <code>connect github</code> to link your account.</p>'
+  + '<p class="hint">Try <code>work on owner/repo</code> to start a task.</p>'
   + '<p class="flourish">· · — · ·  named for Ada Lovelace, 1815–1852  · · — · ·</p></div>';
 function renderWelcome(){ timeline.innerHTML = WELCOME_HTML; }
 
