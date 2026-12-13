@@ -6,11 +6,12 @@
  */
 
 import type { GithubTokenRecord, Store } from "./store.ts";
-import { pgConfig } from "./pg-config.ts";
+import { pgConfig, survivePgErrors } from "./pg-config.ts";
 
 export class PostgresStore implements Store {
   private readonly env: NodeJS.ProcessEnv;
   private pool: {
+    on(event: "error", listener: (err: Error) => void): unknown;
     query: (text: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }>;
   } | null = null;
 
@@ -20,12 +21,12 @@ export class PostgresStore implements Store {
 
   async init(): Promise<void> {
     const pg = (await import("pg")).default as unknown as {
-      Pool: new (cfg: Record<string, unknown>) => PostgresStore["pool"];
+      Pool: new (cfg: Record<string, unknown>) => NonNullable<PostgresStore["pool"]>;
     };
     // Same settings as Flue's persistence adapter (agent/db.ts), read once in
     // pg-config.ts so a deployment cannot end up with one connected and the
     // other silently on a fallback.
-    this.pool = new pg.Pool(pgConfig(this.env) as unknown as Record<string, unknown>);
+    this.pool = survivePgErrors(new pg.Pool(pgConfig(this.env) as unknown as Record<string, unknown>), "store");
     await this.q(`CREATE TABLE IF NOT EXISTS github_tokens (
       user_key text PRIMARY KEY,
       access_token text NOT NULL,

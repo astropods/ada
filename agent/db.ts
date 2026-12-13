@@ -34,14 +34,17 @@ import { join } from "node:path";
 import { sqlite } from "@flue/runtime/node";
 import { postgres, type PostgresParameter, type PostgresQuery } from "@flue/postgres";
 import type { PersistenceAdapter } from "@flue/runtime/adapter";
-import { pgConfig, postgresConfigured } from "./store/pg-config.ts";
+import { pgConfig, pgErrorLogger, postgresConfigured, survivePgErrors } from "./store/pg-config.ts";
 
 interface PgPool {
+  on(event: "error", listener: (err: Error) => void): unknown;
   query(text: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
   connect(): Promise<PgClient>;
   end(): Promise<void>;
 }
 interface PgClient {
+  on(event: "error", listener: (err: Error) => void): unknown;
+  removeListener(event: "error", listener: (err: Error) => void): unknown;
   query(text: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
   release(): void;
 }
@@ -64,7 +67,7 @@ export function postgresAdapter(): PersistenceAdapter {
       const pg = (await import("pg")).default as unknown as {
         Pool: new (cfg: Record<string, unknown>) => PgPool;
       };
-      return new pg.Pool({ ...pgConfig(), max: Number(process.env.ADA_DB_POOL_MAX ?? 10) });
+      return survivePgErrors(new pg.Pool({ ...pgConfig(), max: Number(process.env.ADA_DB_POOL_MAX ?? 10) }), "conversation store");
     })();
     return poolPromise;
   }
@@ -79,6 +82,9 @@ export function postgresAdapter(): PersistenceAdapter {
       // adapter's fence algorithm depends on row locks, which do not hold
       // across pooled connections.
       const client = await (await pool()).connect();
+      // A checked-out client emits its own `error` between statements; pg-pool only guards idle ones.
+      const onError = pgErrorLogger("conversation transaction");
+      client.on("error", onError);
       try {
         await client.query("BEGIN");
         const result = await fn({
@@ -96,6 +102,7 @@ export function postgresAdapter(): PersistenceAdapter {
         }
         throw e;
       } finally {
+        client.removeListener("error", onError);
         client.release();
       }
     },
