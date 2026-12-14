@@ -118,6 +118,43 @@ export function checkoutRepo(instanceId: string) {
   });
 }
 
+const BRANCH = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[A-Za-z0-9._\/-]{1,200}(?<![./])$/;
+
+/**
+ * Push a branch as the app, after checking the person asking may push to the
+ * repository. It pushes to the repository's own URL, not `origin`.
+ */
+export function pushBranch(instanceId: string) {
+  return defineTool({
+    name: "push_branch",
+    description:
+      "Push a local branch of a checked-out repository to GitHub. Use this instead of `git push`. " +
+      "It checks that the person asking can push to the repository.",
+    input: v.object({
+      repo: v.pipe(v.string(), v.description("The repository as owner/repo.")),
+      branch: v.pipe(v.string(), v.description("The local branch to push.")),
+    }),
+    output: v.object({ branch: v.string(), url: v.string() }),
+    harness: true,
+    async run({ data, harness }) {
+      if (!BRANCH.test(data.branch)) throw new Error(`"${data.branch}" is not a branch name I can push.`);
+      const { spec, token } = await authorizedRepo(instanceId, data.repo);
+      const sandbox = harness.sandbox;
+      const dir = (await sandbox.exists(`${spec.repo}/.git`)) ? spec.repo : (await sandbox.exists(".git")) ? "." : null;
+      if (!dir) throw new Error(`There's no checkout of ${spec.owner}/${spec.repo}. Clone it with checkout_repo first.`);
+      // owner, repo and branch are validated above, so they hold no shell metacharacters.
+      const result = await sandbox.exec(
+        `git -C ${dir} push https://github.com/${spec.owner}/${spec.repo}.git refs/heads/${data.branch}:refs/heads/${data.branch}`,
+        { env: { GH_TOKEN: token, GITHUB_TOKEN: token }, timeoutMs: 5 * 60 * 1000 },
+      );
+      if (result.exitCode !== 0) {
+        throw new Error(`push failed: ${(result.stderr || result.stdout).trim().slice(0, 300)}`);
+      }
+      return { output: { branch: data.branch, url: `https://github.com/${spec.owner}/${spec.repo}/tree/${data.branch}` } };
+    },
+  });
+}
+
 /**
  * Open a pull request as the app, after checking the person asking may push to
  * the repository. The body ends with who asked for it.

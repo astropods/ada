@@ -8,6 +8,8 @@ import type { AppSummary } from "./auth/github-app.ts";
 export function githubPromptGuidance(opts: {
   configured: boolean;
   connected: boolean;
+  /** Whether `git`/`gh` in the shell carry the app's token. */
+  shell?: boolean;
   app?: AppSummary;
 }): string {
   const base =
@@ -35,12 +37,14 @@ export function githubPromptGuidance(opts: {
   const bot = opts.app?.slug ? `${opts.app.slug}[bot]` : "the app's bot account";
   return (
     base +
-    ` You ARE authenticated to GitHub as the app (GH_TOKEN is an installation token), and commits, ` +
-    `pushes, pull requests and comments show as ${bot}. ` +
-    "Use `git`/`gh` normally to clone, create a branch, and push. " +
+    ` Ada's GitHub App is installed, and commits, pushes, pull requests and comments show as ${bot}. ` +
+    (opts.shell
+      ? "Your shell is authenticated as the app (GH_TOKEN is an installation token): use `git`/`gh` normally to clone, branch and push. "
+      : "Your shell is NOT authenticated: clone with `checkout_repo`, commit locally with `git`, and push ONLY with the " +
+        "`push_branch` tool, which checks that the person asking can push. A plain `git push` will fail. ") +
     "Open pull requests ONLY with the `open_pull_request` tool, never `gh pr create`: it checks that the person " +
     "asking can push to the repository and credits them in the body. " +
-    "If `checkout_repo` or `open_pull_request` asks the person to sign in or says they can't push, " +
+    "If `checkout_repo`, `push_branch` or `open_pull_request` asks the person to sign in or says they can't push, " +
     "pass that message on as it is and stop. Do not work around it. " +
     `Your access is limited to the repositories in ${owner} that the app is INSTALLED on. ` +
     "Do NOT fork: the app token cannot create forks and will get a 403. " +

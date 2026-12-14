@@ -55,6 +55,8 @@ export interface SessionEnv {
   githubConfigured: boolean;
   /** Whether this turn holds an installation token, so `git`/`gh` act as the app. */
   githubConnected: boolean;
+  /** Whether the shell holds that token; only a room task's turn does. */
+  githubShell?: boolean;
   githubApp?: AppSummary;
   /** The repo this thread is bound to, if any. */
   repo?: RepoSpec;

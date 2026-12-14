@@ -4,10 +4,11 @@ import type { StreamHooks, StreamOptions } from "@astropods/adapter-core";
 import { setGitHubApp, type AdaGitHubApp } from "../agent/auth/github-app.ts";
 import { ACCESS_TTL_MS, createRepoAccess, type Requester } from "../agent/auth/repo-access.ts";
 import { getSessionEnv, setSessionEnv } from "../agent/agents/session-env.ts";
-import { checkoutRepo, openPullRequest } from "../agent/agents/tools.ts";
+import { checkoutRepo, openPullRequest, pushBranch } from "../agent/agents/tools.ts";
+import { githubPromptGuidance } from "../agent/github-guidance.ts";
 import { AdaMessagingAdapter, messagingRequester } from "../agent/messaging/adapter.ts";
 import { SessionRegistry } from "../agent/session/registry.ts";
-import { SessionRunner, type TurnOpts } from "../agent/session/runner.ts";
+import { SessionRunner, shellTokenFor, type TurnOpts } from "../agent/session/runner.ts";
 import { InMemoryResultStore } from "../agent/persistence/results.ts";
 import { InMemoryStore } from "../agent/store/store.ts";
 import { appWith, config, fakeGitHub, installedRoutes, type Reply } from "./fake-github.ts";
@@ -356,4 +357,76 @@ test("open_pull_request refuses a person without push access and opens nothing",
 
   expect((result as { error?: Error }).error?.message).toContain("can't push to acme/widgets");
   expect(pulls, "the write is never attempted").toHaveLength(0);
+});
+
+/* The shell: a person's turn holds no token, so a plain git push can't skip the check. */
+
+function checkoutSandbox() {
+  const execs: Array<{ command: string; env?: Record<string, string> }> = [];
+  return {
+    execs,
+    sandbox: {
+      exists: async (path: string) => path === "widgets/.git",
+      exec: async (command: string, opts?: { env?: Record<string, string> }) => {
+        execs.push({ command, env: opts?.env });
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    },
+  };
+}
+
+test("a person's turn gives the shell no GitHub token; a room task's does", () => {
+  expect(shellTokenFor(ALICE, "ghs_app"), "a person pushes only through push_branch").toBeUndefined();
+  expect(shellTokenFor(undefined, "ghs_app"), "an unknown requester gets no token either").toBeUndefined();
+  expect(shellTokenFor(ROOM, "ghs_app"), "room authorization already chose who may assign the task").toBe("ghs_app");
+});
+
+test("the guidance tells a person's turn to push with push_branch, and a room task's to use git", () => {
+  const person = githubPromptGuidance({ configured: true, connected: true, shell: false });
+  expect(person).toContain("push ONLY with the `push_branch` tool");
+  const room = githubPromptGuidance({ configured: true, connected: true, shell: true });
+  expect(room).toContain("use `git`/`gh` normally");
+});
+
+test("push_branch pushes to the repository's own URL with the token for that command only", async () => {
+  const { app, checked } = appWithPeople(true, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  try {
+    withRequester("sess_push_ok", ALICE);
+    const { sandbox, execs } = checkoutSandbox();
+    const run = pushBranch("sess_push_ok").run as unknown as (ctx: unknown) => Promise<{ output: { url: string } }>;
+
+    const out = await run({ data: { repo: "acme/widgets", branch: "fix/step-limit" }, harness: { sandbox } });
+    expect(checked, "the person is checked before pushing").toEqual([{ requester: ALICE, repo: "acme/widgets" }]);
+    expect(execs).toHaveLength(1);
+    expect(execs[0].command, "pushes to the authorized repository, not whatever origin points at").toBe(
+      "git -C widgets push https://github.com/acme/widgets.git refs/heads/fix/step-limit:refs/heads/fix/step-limit",
+    );
+    expect(execs[0].env?.GH_TOKEN, "the token rides on this command only").toBeTruthy();
+    expect(out.output.url).toBe("https://github.com/acme/widgets/tree/fix/step-limit");
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("push_branch refuses a person without push access and pushes nothing", async () => {
+  const { app } = appWithPeople(false, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  try {
+    withRequester("sess_push_denied", ALICE);
+    const { sandbox, execs } = checkoutSandbox();
+    const run = pushBranch("sess_push_denied").run as unknown as (ctx: unknown) => Promise<unknown>;
+
+    await expect(run({ data: { repo: "acme/widgets", branch: "fix/x" }, harness: { sandbox } })).rejects.toThrow(/can't push to acme\/widgets/);
+    expect(execs, "nothing is pushed for a refused person").toHaveLength(0);
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("push_branch rejects a branch name that could inject a command or a refspec", async () => {
+  const run = pushBranch("sess_push_bad").run as unknown as (ctx: unknown) => Promise<unknown>;
+  for (const branch of ["main; rm -rf /", "-f", "a..b", "x:refs/heads/main", "feat/", "$(id)"]) {
+    await expect(run({ data: { repo: "acme/widgets", branch }, harness: { sandbox: checkoutSandbox().sandbox } }), branch).rejects.toThrow(/not a branch name/);
+  }
 });
