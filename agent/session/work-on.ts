@@ -68,13 +68,13 @@ export async function bindRepo(opts: {
         `One repo per thread. Start a **new** thread to work on \`${spec.owner}/${spec.repo}\`.`,
     };
   }
-  const refusal = await repoRefusal(spec);
-  if (refusal) return { ok: false, message: refusal };
   const github = getGitHubApp();
   if (github) {
     const access = await github.checkAccess(opts.requester, spec);
     if (!access.ok) return { ok: false, message: access.message };
   }
+  const refusal = await repoRefusal(spec);
+  if (refusal) return { ok: false, message: refusal };
   await store.kvPut(REPO_NS, conversationId, spec);
   return {
     ok: true,

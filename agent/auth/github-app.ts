@@ -159,7 +159,7 @@ export interface AdaGitHubApp {
   status(): Promise<AppStatusSummary>;
   /** Token and identity for a turn, with the bound repository checked first. */
   forTurn(repo?: RepoSpec): Promise<TurnGitHub>;
-  /** The installation token, once the app covers `spec`. */
+  /** An installation token for `spec` alone, once the app covers it. */
   tokenFor(spec: RepoSpec): Promise<string>;
   repositories(): Promise<InstallationRepos>;
   /** Whether `requester` may have Ada work in `spec`: push access for a person, always for a room task. */
@@ -356,7 +356,9 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
     const token = await installationToken();
     if (!slug) await status().catch(() => undefined);
     const covers = (list: InstallationRepos) => list.repos.some((r) => r.toLowerCase() === name.toLowerCase());
-    if (covers(await coveredRepos(token, false)) || covers(await coveredRepos(token, true))) return token;
+    if (covers(await coveredRepos(token, false)) || covers(await coveredRepos(token, true))) {
+      return sdk.token({ repositories: [spec.repo] });
+    }
     throw new RepoNotInstalledError(
       `Ada's GitHub App${slug ? ` (${slug})` : ""} isn't installed on ${name}. ` +
         `An owner of ${config.owner} can add the repository at ${installUrl()}, then ask again.`,

@@ -50,6 +50,25 @@ test("a brought app needs the callback until a person signs in, then sign-in is 
   expect(await app.chatSignInHint(), "no hint once sign-in works").toBeNull();
 });
 
+test("a person who isn't an admin can finish sign-in, though setup is admin-only", async () => {
+  const github = fakeGitHub(signInRoutes);
+  const app = createAdaGitHubApp(withSecret, { authorize: () => false, fetch: github.impl });
+
+  const state = new URL(await app.sdk.users.signInUrl("U-bob", { label: "Bob" })).searchParams.get("state")!;
+  const confirm = await (await app.handle(new Request(`${CALLBACK}?code=c1&state=${encodeURIComponent(state)}`)))!.text();
+  const linked = await app.handle(
+    new Request(`${BASE}/github-app/user/confirm`, {
+      method: "POST",
+      headers: { ...sameSite, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ n: hidden(confirm, "n"), c: hidden(confirm, "c"), decision: "link" }).toString(),
+    }),
+  );
+  expect(linked!.status, "the SDK's sign-in routes don't apply setup's admin check").toBe(200);
+  expect((await app.chatSignIn()).state).toBe("ready");
+  const setup = await app.handle(new Request(`${BASE}/github-app`));
+  expect(setup!.status, "the setup page itself stays admin-only").toBe(403);
+});
+
 test("an app created from the setup page is ready: its manifest registered the callback", async () => {
   const github = fakeGitHub({
     ...installedRoutes(() => []),

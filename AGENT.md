@@ -107,10 +107,14 @@ container and nobody connects a personal account.
   (whose verified email is in `ADMIN_EMAILS`) create one from the setup page at
   `/github-app`. Then an owner of the organization installs the app on the
   repositories Ada should work on.
-- **Work** — each turn gets an installation token as `GH_TOKEN` in the sandbox
-  env, and the app's bot as the git author, so commits, pushes, pull requests and
-  comments show as `<slug>[bot]`. The `checkout_repo` tool clones with that token
-  server-side: the model names `owner/repo` and never handles a credential.
+- **Work** — commits, pushes, pull requests and comments show as `<slug>[bot]`,
+  the app's bot. A person's turn gives the shell no token: Ada clones with
+  `checkout_repo`, pushes with `push_branch` and opens pull requests with
+  `open_pull_request`, each after checking the person can push. Those tools
+  hand git a token scoped to that one repository, so the model names
+  `owner/repo` and never handles a credential that reaches another. A room
+  task's shell holds the installation token as `GH_TOKEN`: scoped to the room's
+  bound repository, or covering every installed one when none is bound.
 - **Not installed** — `work on` or `checkout_repo` on a repository the app
   doesn't cover fails with who can install the app on it, and where.
 

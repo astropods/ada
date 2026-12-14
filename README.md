@@ -322,8 +322,8 @@ npm test                                       # or: npm run test:ui
 |---|---|
 | `server-sse.spec.ts` | `Last-Event-ID` beats a stale `?lastEventId` query; `DELETE /sessions/:id` semantics |
 | `session-authz.spec.ts` | Whose session an authorized user may read/drive/delete; `/agents/ada/*` is gated; 404-vs-403 |
-| `github-app.spec.ts` | Repository operations use the GitHub App's installation token and bot identity; a repo the installation doesn't cover fails with how to install the app; the setup page admits admins only |
-| `repo-access.spec.ts` | A person in chat needs push access to the repository (signed in through the app, cached five minutes); not signed in gets a private sign-in link; a room task skips the check; the check sits in `work on`, the runner, `checkout_repo` and `open_pull_request`; pull request bodies credit who asked |
+| `github-app.spec.ts` | Repository operations use the GitHub App's installation token, scoped to the repository for git, and bot identity; a repo the installation doesn't cover fails with how to install the app; the setup page admits admins only |
+| `repo-access.spec.ts` | A person in chat needs push access to the repository (signed in through the app, cached five minutes); not signed in gets a private sign-in link; a room task skips the check; the check sits in `work on`, the runner, `checkout_repo` and `open_pull_request`; pull request bodies credit who asked; git that carries the token skips hooks (real git) and `push_branch` refuses a checkout configured to divert it |
 | `thread-context.spec.ts` | A Slack mention reads the thread in; an empty first read is retried (bounded), capped, and degrades when unavailable |
 | `native-router.spec.ts` | Native prompt dispatch is refused; a context-less render still selects the sandbox |
 | `chat-sign-in.spec.ts` | Chat sign-in is ready only once Ada created the app at this URL or a sign-in succeeded through it; until then links carry a pointer to `/github-app/chat-sign-in`, which gives the exact fix. `github_sign_in` mints a person's link only in a private chat, and the guidance sends sign-in requests to it |
@@ -556,8 +556,8 @@ That toggle is the dynamic-agent property the hooks API exists for: the flag is
 narrates the resource change to the model, so it knows its capabilities shifted.
 
 The Ada-specific one is `secrets-handling`. Ada's tool output is streamed to
-Slack and retained in a replayable event log, and `GH_TOKEN` is in the sandbox
-env — so a casual `env`, `cat .env`, or `curl -v` publishes a live credential to
+Slack and retained in a replayable event log, and a room task's sandbox env holds
+`GH_TOKEN` — so a casual `env`, `cat .env`, or `curl -v` publishes a live credential to
 everyone in the channel. The skill calls those commands out by name.
 
 ## Working on Slack (threads, repos, concurrency)
@@ -958,7 +958,8 @@ RUN_FINISHED
 
 Ada works on GitHub as its own GitHub App, through
 [`@astropods/github-appsdk`](https://github.com/astropods/github-appsdk). Every
-clone, push, pull request and comment uses an installation token, and git
+clone, push, pull request and comment uses an installation token (scoped to one
+repository wherever Ada hands one to git), and git
 commits are authored by the app's bot, so the work shows as `<slug>[bot]`
 rather than as the person who asked.
 
@@ -1014,9 +1015,22 @@ the web app's Settings panel shows "chat sign-in: one step left" with a
 "Finish chat sign-in" link for admins. A changed public URL counts as
 unconfirmed again, since GitHub still points at the old address.
 
-`gh` and `git push` in the sandbox still carry the installation token, which
-covers every installed repository. The checks above gate Ada's own steps, not
-what a shell command can reach.
+#### What a token can reach
+
+- **A person's turn:** the shell holds no GitHub token. `checkout_repo` and
+  `push_branch` run git with a token scoped to the one repository the person
+  was checked for (`tokenFor` mints it with `repositories`), so anything that
+  reads it reaches only a repository they can already push to. The git that
+  carries it ignores the checkout's hooks and the sandbox's own git config, and
+  takes credentials only from `gh` (`safeGit` in `agent/session/repo.ts`).
+  `push_branch` refuses a checkout whose `.git/config` sets `url.*`,
+  `include.*`, `credential.*`, `http.*` or a hook path, since a `-c` flag can't
+  override those.
+- **A room task's turn:** the shell holds the installation token as
+  `GH_TOKEN`, scoped to the room's bound repository when there is one, and
+  covering every installed repository otherwise. Room authorization decided who
+  may assign the task; it doesn't limit which installed repository the task's
+  commands can reach.
 
 ### Set it up
 

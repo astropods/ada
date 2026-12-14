@@ -146,15 +146,19 @@ async function runCheckout(repo: string, sandbox: ReturnType<typeof recordingSan
   return run({ data: { repo }, log: { info: () => undefined }, harness: { sandbox } });
 }
 
-test("checkout_repo clones with the app's installation token", async () => {
-  const { app } = appWith(installedRoutes(() => ["acme/widgets"]));
+test("checkout_repo clones with an installation token scoped to that one repository", async () => {
+  const { app, calls } = appWith(installedRoutes(() => ["acme/widgets"]));
   setGitHubApp(app);
   try {
     const { sandbox, execs } = recordingSandbox();
     await runCheckout("acme/widgets", sandbox);
-    const clone = execs.find((e) => e.command.includes("git -c pack.threads=1 clone"));
+    const clone = execs.find((e) => e.command.includes("clone --depth=1"));
     expect(clone?.command).toContain("https://github.com/acme/widgets.git");
     expect(clone?.env?.GH_TOKEN).toBe(INSTALLATION_TOKEN);
+    const mints = calls.filter((c) => c.path === "/app/installations/42/access_tokens");
+    expect(mints.map((c) => c.body), "the sandbox's token reaches only this repository; the full one stays in Ada").toContainEqual({
+      repositories: ["widgets"],
+    });
   } finally {
     setGitHubApp(null);
   }
@@ -175,7 +179,7 @@ test("checkout_repo refuses a repository the app isn't installed on, before clon
 });
 
 /** Runs a chat message through the adapter with a runner that records turns. */
-async function chat(text: string) {
+async function chat(text: string, extra: Partial<StreamOptions> = {}) {
   const turns: string[] = [];
   const runner = {
     async continueSession(_id: string, opts: { prompt: string }) {
@@ -190,20 +194,37 @@ async function chat(text: string) {
     onError() {},
     onFinish() {},
   } as unknown as StreamHooks;
-  const options = { conversationId: "thread-gh", userId: "U1" } as unknown as StreamOptions;
+  const options = { conversationId: "thread-gh", userId: "U1", ...extra } as unknown as StreamOptions;
   await new AdaMessagingAdapter(store, runner).stream(text, hooks, options);
   return { reply: chunks.join(""), turns, store };
 }
 
-test("work on a repository the app isn't installed on replies with how to install it, and binds nothing", async () => {
+const roomTask = {
+  platformContext: { platformData: { mesh_kind: "task", mesh_task_id: "t_1", mesh_data: "[]", mesh_metadata: "{}" } },
+} as unknown as Partial<StreamOptions>;
+
+test("work on a repository the app isn't installed on tells an authorized requester how to install it, and binds nothing", async () => {
   const { app } = appWith(installedRoutes(() => ["acme/widgets"]));
   setGitHubApp(app);
   try {
-    const { reply, turns, store } = await chat("work on acme/secret");
+    const { reply, turns, store } = await chat("work on acme/secret", roomTask);
     expect(reply).toContain("isn't installed on acme/secret");
     expect(reply).toContain("https://github.com/apps/ada-acme/installations/new");
     expect(turns).toHaveLength(0);
     expect(await store.kvGet("conv_repo", "thread-gh"), "the thread stays unbound").toBeNull();
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("a person who hasn't passed the access check doesn't learn whether the app covers a repository", async () => {
+  const { app } = appWith(installedRoutes(() => ["acme/widgets"]));
+  setGitHubApp(app);
+  try {
+    const { reply, turns } = await chat("work on acme/secret");
+    expect(reply, "the coverage message is only for someone allowed to work there").not.toContain("isn't installed");
+    expect(reply).not.toContain("installations/new");
+    expect(turns).toHaveLength(0);
   } finally {
     setGitHubApp(null);
   }

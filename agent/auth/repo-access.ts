@@ -52,7 +52,7 @@ export interface RepoAccessDeps {
 export function createRepoAccess(deps: RepoAccessDeps): RepoAccess {
   const fetchImpl = deps.fetch ?? fetch;
   const now = deps.now ?? Date.now;
-  const cache = new Map<string, { at: number; push: boolean; login?: string }>();
+  const cache = new Map<string, { at: number; push: boolean; login?: string; hidden?: boolean }>();
 
   async function signInVerdict(person: Extract<Requester, { kind: "person" }>, name: string): Promise<AccessVerdict> {
     if (!person.private) {
@@ -78,7 +78,7 @@ export function createRepoAccess(deps: RepoAccessDeps): RepoAccess {
 
     const cacheKey = `${requester.key}\n${name.toLowerCase()}`;
     const hit = cache.get(cacheKey);
-    if (hit && now() - hit.at < ACCESS_TTL_MS) return verdict(hit.push, hit.login, name);
+    if (hit && now() - hit.at < ACCESS_TTL_MS) return verdict(hit.push, hit.login, name, hit.hidden);
 
     let token: string;
     let login: string | undefined;
@@ -107,22 +107,31 @@ export function createRepoAccess(deps: RepoAccessDeps): RepoAccess {
       return signInVerdict(requester, name);
     }
     let push: boolean;
+    let hidden = false;
     if (res.ok) {
       push = Boolean(((await res.json()) as { permissions?: { push?: boolean } }).permissions?.push);
     } else if (res.status === 403 || res.status === 404) {
       await res.body?.cancel();
       push = false;
+      hidden = true;
     } else {
       await res.body?.cancel();
       return { ok: false, message: `I couldn't check your GitHub access to ${name} (HTTP ${res.status}). Try again.` };
     }
-    cache.set(cacheKey, { at: now(), push, login });
-    return verdict(push, login, name);
+    cache.set(cacheKey, { at: now(), push, login, hidden });
+    return verdict(push, login, name, hidden);
   }
 
-  function verdict(push: boolean, login: string | undefined, name: string): AccessVerdict {
+  /** A person's token sees only repositories the app is installed on, so a hidden repository may be either. */
+  function verdict(push: boolean, login: string | undefined, name: string, hidden = false): AccessVerdict {
     if (push) return { ok: true, login };
-    return { ok: false, message: `Your GitHub account${login ? ` (${login})` : ""} can't push to ${name}, so I won't work on it for you.` };
+    const account = `Your GitHub account${login ? ` (${login})` : ""}`;
+    return {
+      ok: false,
+      message: hidden
+        ? `${account} can't push to ${name}, or my GitHub App isn't installed on it, so I won't work on it for you.`
+        : `${account} can't push to ${name}, so I won't work on it for you.`,
+    };
   }
 
   return { check };

@@ -355,11 +355,11 @@ export class SessionRunner {
   private async runTurnInner(instanceId: string, opts: TurnOpts, hooks?: TurnHooks): Promise<void> {
     const cwd = await this.workspaceFor(instanceId);
     const githubApp = getGitHubApp();
-    const github: TurnGitHub = githubApp ? await githubApp.forTurn(opts.repo) : {};
     if (githubApp && opts.repo) {
       const access = await githubApp.checkAccess(opts.requester, opts.repo);
       if (!access.ok) throw new RepoAccessDeniedError(access.message);
     }
+    const github: TurnGitHub = githubApp ? await githubApp.forTurn(opts.repo) : {};
     const githubToken = github.token;
     const shellToken = shellTokenFor(opts.requester, githubToken);
     const gitIdentity = github.gitIdentity;

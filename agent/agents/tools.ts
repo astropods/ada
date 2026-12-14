@@ -15,7 +15,7 @@
 
 import { defineTool } from "@flue/runtime";
 import * as v from "valibot";
-import { cloneCommand, parseRepoSpec } from "../session/repo.ts";
+import { cloneCommand, parseRepoSpec, pushCommand } from "../session/repo.ts";
 import { getSessionEnv, setCheckoutDir } from "./session-env.ts";
 import { getGitHubApp, SETUP_PATH, type AdaGitHubApp } from "../auth/github-app.ts";
 import { attribution, withAttribution } from "../auth/repo-access.ts";
@@ -40,9 +40,9 @@ async function authorizedRepo(
         `An admin sets up Ada's GitHub App at ${resolveBaseUrl()}${SETUP_PATH}.`,
     );
   }
-  const token = await github.tokenFor(spec);
   const access = await github.checkAccess(getSessionEnv(instanceId).requester, spec);
   if (!access.ok) throw new Error(access.message);
+  const token = await github.tokenFor(spec);
   return { github, spec, token, login: access.login };
 }
 
@@ -159,10 +159,10 @@ export function pushBranch(instanceId: string) {
       const dir = (await sandbox.exists(`${spec.repo}/.git`)) ? spec.repo : (await sandbox.exists(".git")) ? "." : null;
       if (!dir) throw new Error(`There's no checkout of ${spec.owner}/${spec.repo}. Clone it with checkout_repo first.`);
       // owner, repo and branch are validated above, so they hold no shell metacharacters.
-      const result = await sandbox.exec(
-        `git -C ${dir} push https://github.com/${spec.owner}/${spec.repo}.git refs/heads/${data.branch}:refs/heads/${data.branch}`,
-        { env: { GH_TOKEN: token, GITHUB_TOKEN: token }, timeoutMs: 5 * 60 * 1000 },
-      );
+      const result = await sandbox.exec(pushCommand(spec, dir, data.branch), {
+        env: { GH_TOKEN: token, GITHUB_TOKEN: token },
+        timeoutMs: 5 * 60 * 1000,
+      });
       if (result.exitCode !== 0) {
         throw new Error(`push failed: ${(result.stderr || result.stdout).trim().slice(0, 300)}`);
       }
