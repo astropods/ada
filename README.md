@@ -326,7 +326,7 @@ npm test                                       # or: npm run test:ui
 | `repo-access.spec.ts` | A person in chat needs push access to the repository (signed in through the app, cached five minutes); not signed in gets a private sign-in link; a room task skips the check; the check sits in `work on`, the runner, `checkout_repo` and `open_pull_request`; pull request bodies credit who asked |
 | `thread-context.spec.ts` | A Slack mention reads the thread in; an empty first read is retried (bounded), capped, and degrades when unavailable |
 | `native-router.spec.ts` | Native prompt dispatch is refused; a context-less render still selects the sandbox |
-| `chat-sign-in.spec.ts` | Chat sign-in is ready only once Ada created the app at this URL or a sign-in succeeded through it; until then links carry a pointer to `/github-app/chat-sign-in`, which gives the exact fix |
+| `chat-sign-in.spec.ts` | Chat sign-in is ready only once Ada created the app at this URL or a sign-in succeeded through it; until then links carry a pointer to `/github-app/chat-sign-in`, which gives the exact fix. `github_sign_in` mints a person's link only in a private chat, and the guidance sends sign-in requests to it |
 | `work-on-web.spec.ts` | `work on` in the web app binds the repository with no model turn, and keeps one repository per conversation |
 | `background-turn.spec.ts` | `POST /sessions` returns before the turn settles; a pre-dispatch failure still reports |
 | `chat-brevity.spec.ts` | Slack gets the brevity instruction, the browser does not, and it survives follow-ups |
@@ -979,6 +979,7 @@ asking before she works in one (`agent/auth/repo-access.ts`):
   runner clones a bound repository, in `checkout_repo`, and in
   `push_branch` and `open_pull_request`. A person's turn gives the shell no
   GitHub token, so a plain `git push` can't skip the check.
+- **Asking to sign in:** `sign in github` is a command in Slack and the web app, and in any other words the model calls the `github_sign_in` tool (`agent/auth/sign-in.ts` backs all three). A signed-in person is told who they are signed in as.
 - **Not signed in:** Ada replies with a sign-in link from the SDK. She sends it
   only where the person alone sees it (a DM, or the web app); in a channel she
   asks them to send `sign in github` in a DM.

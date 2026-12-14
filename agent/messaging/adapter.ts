@@ -39,7 +39,8 @@ import { getGitHubApp, githubConfigError, SETUP_PATH } from "../auth/github-app.
 import { resolveBaseUrl } from "../auth/base-url.ts";
 import { getServerSecret, buildWatchUrl } from "../auth/connect.ts";
 import { readAttachments } from "./attachments.ts";
-import { SIGN_IN_DIRECTIVE, type Requester } from "../auth/repo-access.ts";
+import type { Requester } from "../auth/repo-access.ts";
+import { isSignInDirective, signInMessage } from "../auth/sign-in.ts";
 
 const THREAD_CTX_NS = "conv_thread_ctx"; // conversationId -> {done} | {attempts}
 
@@ -79,6 +80,7 @@ const ADVERTISED_TOOLS = [
   { name: "grep", title: "Search contents", description: "Search file contents by pattern.", type: "function" },
   { name: "glob", title: "Find files", description: "Find files by path pattern.", type: "function" },
   { name: "checkout_repo", title: "Check out repo", description: "Clone a GitHub repository into the workspace.", type: "function" },
+  { name: "github_sign_in", title: "GitHub sign-in", description: "A GitHub sign-in link for the person asking.", type: "function" },
   { name: "push_branch", title: "Push branch", description: "Push a branch as Ada's GitHub App.", type: "function" },
   { name: "open_pull_request", title: "Open pull request", description: "Open a pull request as Ada's GitHub App.", type: "function" },
 ];
@@ -98,7 +100,7 @@ function parseDirective(prompt: string): Directive | null {
   const t = prompt.replace(/^\s*(?:<@[^>]+>\s*)+/, "").trim();
   const lower = t.toLowerCase().replace(/^\//, "");
   if (lower === "whoami") return { kind: "whoami" };
-  if (["connect-github", "connect github", SIGN_IN_DIRECTIVE, "sign in"].includes(lower)) return { kind: "connect" };
+  if (isSignInDirective(t)) return { kind: "connect" };
   const setup = t.match(/^\/?setup-github(?:\s+(\S+))?\s*$/i);
   if (setup) return { kind: "setup", org: setup[1] };
   const work = parseWorkOn(t);
@@ -307,24 +309,8 @@ export class AdaMessagingAdapter implements AgentAdapter {
 
   /** The reply to `sign in github`: a sign-in link, sent only where the sender alone sees it. */
   private async signInReply(options: StreamOptions): Promise<string> {
-    const github = getGitHubApp();
-    if (!github) return `GitHub: ${await githubSummary()}.`;
-    const requester = messagingRequester(options);
-    if (requester.kind === "room") return "A room task doesn't need a GitHub sign-in.";
-    const why =
-      "I work on GitHub as my own app. Signing in only lets me check you can push to a repository before I work on it.";
-    try {
-      const user = await github.sdk.users.get(requester.key);
-      if (user) return `You're signed in to GitHub as ${user.login}. ${why}`;
-      if (!requester.private) {
-        return `Send me \`${SIGN_IN_DIRECTIVE}\` in a direct message. A sign-in link posted here would be visible to everyone.`;
-      }
-      const url = await github.sdk.users.signInUrl(requester.key, { label: requester.label });
-      const hint = await github.chatSignInHint();
-      return `${why} Sign in here (the link works once, for 10 minutes): ${url}${hint ? `\n\n${hint}` : ""}`;
-    } catch (err) {
-      return `GitHub sign-in isn't available on this agent: ${(err as Error).message}`;
-    }
+    if (!getGitHubApp()) return `GitHub: ${await githubSummary()}.`;
+    return signInMessage(messagingRequester(options));
   }
 
   /**

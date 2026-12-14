@@ -16,7 +16,10 @@ export function githubPromptGuidance(opts: {
     "GitHub access on this agent (called Ada) is managed for the user. " +
     "NEVER ask the user to paste a Personal Access Token, never run `gh auth login`, " +
     "never tell them to set GH_TOKEN, and never accept a token pasted into the conversation. " +
-    "Ada works on GitHub as its own GitHub App, not as the person asking, so there is no account for anyone to connect.";
+    "Ada works on GitHub as its own GitHub App, not as the person asking. " +
+    "People sign in to GitHub once, only so Ada can check they can push to a repository before she works in it; " +
+    "signing in never gives Ada their access. When someone asks to sign in, connect or link GitHub, or for a sign-in link, " +
+    "call the `github_sign_in` tool and pass its message on as it is. Never tell them signing in isn't needed.";
   const owner = opts.app?.owner ?? "the organization it is installed on";
   const installUrl = opts.app?.installUrl ?? "the GitHub App's installation page";
   if (!opts.configured) {
@@ -50,6 +53,6 @@ export function githubPromptGuidance(opts: {
     "Do NOT fork: the app token cannot create forks and will get a 403. " +
     "If a `git push` or `gh` call returns 403 or 'not found', or `checkout_repo` says the app isn't installed, " +
     "do NOT retry, fork, or suggest a PAT. Tell the user that the app needs installing on that repository " +
-    `by an owner of ${owner}, at ${installUrl}. Nobody fixes this by connecting their own GitHub account.`
+    `by an owner of ${owner}, at ${installUrl}. Signing in doesn't fix this: the app itself needs installing.`
   );
 }

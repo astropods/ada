@@ -19,6 +19,7 @@ import { cloneCommand, parseRepoSpec } from "../session/repo.ts";
 import { getSessionEnv, setCheckoutDir } from "./session-env.ts";
 import { getGitHubApp, SETUP_PATH, type AdaGitHubApp } from "../auth/github-app.ts";
 import { attribution, withAttribution } from "../auth/repo-access.ts";
+import { signInMessage } from "../auth/sign-in.ts";
 import type { RepoSpec } from "../session/repo.ts";
 import { resolveBaseUrl } from "../auth/base-url.ts";
 import { readRepoRules, renderRules, sandboxExec } from "./repo-rules.ts";
@@ -114,6 +115,21 @@ export function checkoutRepo(instanceId: string) {
       // discovery sees the repo rather than the directory it sits in.
       setCheckoutDir(instanceId, dir);
       return { output: { dir, cloned, conventions } };
+    },
+  });
+}
+
+/** A GitHub sign-in link for the person asking, or who they're already signed in as. */
+export function githubSignIn(instanceId: string) {
+  return defineTool({
+    name: "github_sign_in",
+    description:
+      "Get a GitHub sign-in link for the person asking, or who they're already signed in as. Use it when they ask to sign in, " +
+      "connect or link GitHub, or when another tool says they must sign in. Pass the message on as it is.",
+    input: v.object({}),
+    output: v.object({ message: v.string() }),
+    async run() {
+      return { output: { message: await signInMessage(getSessionEnv(instanceId).requester) } };
     },
   });
 }

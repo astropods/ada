@@ -45,6 +45,7 @@ import { bodyLimit } from "hono/body-limit";
 import { SessionRegistry } from "./session/registry.ts";
 import { SessionRunner, type TurnOpts } from "./session/runner.ts";
 import { bindRepo, boundRepo, parseWorkOn, unbindRepo } from "./session/work-on.ts";
+import { isSignInDirective, signInMessage } from "./auth/sign-in.ts";
 import { startWorkspaceGc } from "./session/workspace.ts";
 import {
   checkUploadLimits,
@@ -525,6 +526,7 @@ const turnBodyLimit = bodyLimit({
 
 /** A `work on` message binds the session's repository first; any other turn runs on the one bound. */
 async function webTurn(sessionId: string | null, prompt: string, requester: Requester): Promise<Pick<TurnOpts, "prepare" | "repo">> {
+  if (isSignInDirective(prompt)) return { prepare: async () => ({ reply: await signInMessage(requester) }) };
   const work = parseWorkOn(prompt);
   if (work) {
     return {

@@ -41,7 +41,7 @@ import { remote } from "../session/remote-sandbox.ts";
 import { astro } from "../session/astro-sandbox.ts";
 import type { AgentProps } from "@flue/runtime";
 import { getSessionEnv } from "./session-env.ts";
-import { checkoutRepo, openPullRequest, pushBranch } from "./tools.ts";
+import { checkoutRepo, githubSignIn, openPullRequest, pushBranch } from "./tools.ts";
 import { registerProviders } from "../config/model.ts";
 import { githubPromptGuidance } from "../github-guidance.ts";
 import { injectRepoRules } from "./repo-rules.ts";
@@ -152,6 +152,7 @@ export function Ada({ id }: AgentProps) {
   // credential and cannot redirect one to an arbitrary host.
   if (env.githubConnected) {
     useTool(checkoutRepo(id));
+    useTool(githubSignIn(id));
     useTool(pushBranch(id));
     useTool(openPullRequest(id));
   }

@@ -45,3 +45,12 @@ test("the web chat keeps one repository per conversation", async ({ request }) =
     "already working on `acme/widgets`",
   );
 });
+
+test("sign in github in the web chat answers without a model turn", async ({ request }) => {
+  const { sessionId } = await (await request.post("/sessions", { data: { prompt: "sign in github" } })).json();
+  const stream = await streamUntil(sessionId, /RUN_FINISHED|RUN_ERROR/);
+  expect(stream, "the test server has no GitHub App, and says so instead of running the model").toContain(
+    "GitHub isn't set up on this agent yet",
+  );
+  expect(stream).not.toContain("RUN_ERROR");
+});

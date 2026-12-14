@@ -2,6 +2,12 @@ import { test, expect } from "@playwright/test";
 import { memorySecretStore } from "@astropods/github-appsdk";
 import { CHAT_SIGN_IN_PATH, createAdaGitHubApp, type ChatSignInStatus } from "../agent/auth/github-app.ts";
 import { chatSignInPage } from "../agent/transport/pages.ts";
+import { setGitHubApp } from "../agent/auth/github-app.ts";
+import { getSessionEnv, setSessionEnv } from "../agent/agents/session-env.ts";
+import { githubSignIn } from "../agent/agents/tools.ts";
+import { githubPromptGuidance } from "../agent/github-guidance.ts";
+import { isSignInDirective } from "../agent/auth/sign-in.ts";
+import type { Requester } from "../agent/auth/repo-access.ts";
 import { appWith, config, fakeGitHub, installedRoutes, privateKey } from "./fake-github.ts";
 
 const BASE = "https://ada.example";
@@ -114,4 +120,65 @@ test("the chat sign-in route is served by Ada, not the SDK's setup routes", asyn
   const res = await request.get(CHAT_SIGN_IN_PATH, { maxRedirects: 0 });
   expect(res.status(), "with GitHub off it sends the admin to set up the app first").toBe(302);
   expect(res.headers()["location"]).toBe("/github-app");
+});
+
+/* Asking for a sign-in link, in any words and on any surface. */
+
+async function askForLink(requester: Requester, signedIn = false): Promise<string> {
+  const { app } = appWith(signInRoutes, withSecret);
+  if (signedIn) {
+    const sdkUsers = app.sdk.users;
+    app.sdk.users = { ...sdkUsers, get: async () => ({ login: "alice", id: 7 }) };
+  }
+  setGitHubApp(app);
+  try {
+    setSessionEnv("sess_sign_in_tool", { ...getSessionEnv("sess_sign_in_tool"), requester });
+    const run = githubSignIn("sess_sign_in_tool").run as unknown as (ctx: unknown) => Promise<{ output: { message: string } }>;
+    return (await run({ data: {} })).output.message;
+  } finally {
+    setGitHubApp(null);
+  }
+}
+
+const ALICE: Requester = { kind: "person", key: "U-alice", label: "Alice", private: true };
+
+test("github_sign_in gives a person in a private chat their own sign-in link, with the hint while unconfirmed", async () => {
+  const message = await askForLink(ALICE);
+  expect(message).toContain("login/oauth/authorize");
+  expect(message, "who fixes it if GitHub refuses the link").toContain(CHAT_SIGN_IN_PATH);
+});
+
+test("github_sign_in says who a signed-in person already is instead of minting a link", async () => {
+  const message = await askForLink(ALICE, true);
+  expect(message).toContain("signed in to GitHub as alice");
+  expect(message).not.toContain("oauth/authorize");
+});
+
+test("github_sign_in never posts a link in a shared channel", async () => {
+  const message = await askForLink({ ...ALICE, private: false });
+  expect(message).toContain("direct message");
+  expect(message, "everyone in the channel would see it").not.toContain("oauth/authorize");
+});
+
+test("github_sign_in tells a room task it needs no sign-in", async () => {
+  expect(await askForLink({ kind: "room", roomTaskId: "rt_1" })).toContain("doesn't need a GitHub sign-in");
+});
+
+test("Ada's agent registers github_sign_in", async () => {
+  const src = await (await import("node:fs/promises")).readFile("agent/agents/ada.ts", "utf8");
+  expect(src, "the model can only mint a link through this tool").toMatch(/useTool\(githubSignIn\(id\)\)/);
+});
+
+test("the guidance sends sign-in requests to github_sign_in and no longer says nobody signs in", () => {
+  const guidance = githubPromptGuidance({ configured: true, connected: true, shell: false });
+  expect(guidance).toContain("`github_sign_in`");
+  expect(guidance, "this line made Ada refuse a person asking for a link").not.toContain("no account for anyone to connect");
+  expect(guidance).not.toContain("Nobody fixes this by connecting their own GitHub account");
+});
+
+test("sign in github is a command in any casing, with or without a slash", () => {
+  for (const text of ["sign in github", "Sign In GitHub", "/connect-github", "connect github", " sign in "]) {
+    expect(isSignInDirective(text), text).toBe(true);
+  }
+  expect(isSignInDirective("how do I sign in to github?"), "a question goes to the model, which uses the tool").toBe(false);
 });
