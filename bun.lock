@@ -5,8 +5,8 @@
     "": {
       "name": "ada",
       "dependencies": {
-        "@astropods/github-appsdk": "./vendor/astropods-github-appsdk-0.1.0.tgz",
         "@astropods/adapter-core": "^0.12.1",
+        "@astropods/github-appsdk": "file:./vendor/astropods-github-appsdk-0.1.0.tgz",
         "@earendil-works/pi-ai": "0.83.0",
         "@flue/cli": "2.0.3",
         "@flue/opentelemetry": "2.0.3",
@@ -14,7 +14,7 @@
         "@flue/runtime": "2.0.3",
         "@flue/vite": "2.0.3",
         "@hono/node-server": "^2.1.1",
-        "@opentelemetry/api": "^1.9.0",
+        "@opentelemetry/api": "~1.9.0",
         "@opentelemetry/exporter-metrics-otlp-proto": "0.222.0",
         "@opentelemetry/exporter-trace-otlp-proto": "0.222.0",
         "@opentelemetry/sdk-metrics": "^2.0.0",
