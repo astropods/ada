@@ -6,6 +6,8 @@ import { ACCESS_TTL_MS, createRepoAccess, type Requester } from "../agent/auth/r
 import { getSessionEnv, setSessionEnv } from "../agent/agents/session-env.ts";
 import { checkoutRepo, openPullRequest, pushBranch } from "../agent/agents/tools.ts";
 import { githubPromptGuidance } from "../agent/github-guidance.ts";
+import { bindRepo, boundRepo, parseWorkOn } from "../agent/session/work-on.ts";
+import type { AguiEvent } from "../agent/types/agui.ts";
 import { AdaMessagingAdapter, messagingRequester } from "../agent/messaging/adapter.ts";
 import { SessionRegistry } from "../agent/session/registry.ts";
 import { SessionRunner, shellTokenFor, type TurnOpts } from "../agent/session/runner.ts";
@@ -428,5 +430,101 @@ test("push_branch rejects a branch name that could inject a command or a refspec
   const run = pushBranch("sess_push_bad").run as unknown as (ctx: unknown) => Promise<unknown>;
   for (const branch of ["main; rm -rf /", "-f", "a..b", "x:refs/heads/main", "feat/", "$(id)"]) {
     await expect(run({ data: { repo: "acme/widgets", branch }, harness: { sandbox: checkoutSandbox().sandbox } }), branch).rejects.toThrow(/not a branch name/);
+  }
+});
+
+/* `work on`: one parser and one binding for every chat surface. */
+
+test("work on parses a repository, an optional instruction after it, and leaves other messages alone", () => {
+  expect(parseWorkOn("work on Simwar/home-concierge, look at how it is instrumented")).toEqual({
+    spec: { owner: "Simwar", repo: "home-concierge" },
+    rest: "look at how it is instrumented",
+  });
+  expect(parseWorkOn("/work acme/widgets")).toEqual({ spec: widgets, rest: "" });
+  expect(parseWorkOn("work on https://github.com/acme/widgets"), "a URL keeps working").toEqual({ spec: widgets, rest: "" });
+  expect(parseWorkOn("work on acme/widgets: fix the build")?.rest).toBe("fix the build");
+  expect(parseWorkOn("work on"), "the bare command answers with usage").toEqual({ spec: null, rest: "" });
+  expect(parseWorkOn("work on the tests in this repo"), "prose that isn't a repository is an ordinary message").toBeUndefined();
+  expect(parseWorkOn("workshop ideas")).toBeUndefined();
+});
+
+test("bindRepo stores the binding only for a person who can push", async () => {
+  const { app } = appWithPeople(false, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  try {
+    const store = new InMemoryStore();
+    const refused = await bindRepo({ store, conversationId: "c1", spec: widgets, requester: ALICE });
+    expect(refused.ok).toBe(false);
+    expect(refused.message).toContain("can't push to acme/widgets");
+    expect(await boundRepo(store, "c1"), "a refused person binds nothing").toBeUndefined();
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("work on with an instruction binds after the check, then runs the instruction on that repository", async () => {
+  const { app, checked } = appWithPeople(true, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  try {
+    const { turns, store } = await chat("work on acme/widgets, fix the flaky test");
+    expect(checked[0], "the person is checked before binding").toEqual({ requester: expect.objectContaining({ key: "U-alice" }), repo: "acme/widgets" });
+    expect(await boundRepo(store, "thread-access")).toEqual(widgets);
+    expect(turns).toHaveLength(1);
+    expect(turns[0].repo, "the instruction runs on the repository just bound").toEqual(widgets);
+    expect(turns[0].prompt).toBe("work on acme/widgets, fix the flaky test");
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("work on with an instruction is refused for a person without push access, and runs nothing", async () => {
+  const { app } = appWithPeople(false, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  try {
+    const { reply, turns, store } = await chat("work on acme/widgets, fix the flaky test");
+    expect(reply).toContain("can't push to acme/widgets");
+    expect(turns, "the instruction never reaches the model").toHaveLength(0);
+    expect(await boundRepo(store, "thread-access")).toBeUndefined();
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+function recordingRunner() {
+  const events: AguiEvent[] = [];
+  const registry = new SessionRegistry();
+  const runner = new SessionRunner(registry, new InMemoryStore(), new InMemoryResultStore());
+  return { runner, registry, events, hooks: { onAguiEvent: (e: AguiEvent) => events.push(e) } };
+}
+
+test("a turn prepared with a reply answers as one complete run, without the model", async () => {
+  const { runner, registry, events, hooks } = recordingRunner();
+  await runner.continueSession(
+    "sess_reply",
+    { prompt: "work on acme/widgets", userKey: "U-alice", requester: ALICE, prepare: async () => ({ reply: "Bound." }) },
+    hooks,
+  );
+  expect(events.map((e) => e.type), "a well-formed run the web client can render").toEqual([
+    "RUN_STARTED",
+    "TEXT_MESSAGE_START",
+    "TEXT_MESSAGE_CONTENT",
+    "TEXT_MESSAGE_END",
+    "RUN_FINISHED",
+  ]);
+  expect(events.find((e) => e.type === "TEXT_MESSAGE_CONTENT")).toMatchObject({ delta: "Bound." });
+  expect(registry.status("sess_reply")).toBe("finished");
+});
+
+test("a turn prepared with a repository runs the per-person check on it", async () => {
+  const { app, checked } = appWithPeople(false, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  try {
+    const { runner, registry } = recordingRunner();
+    const opts: TurnOpts = { prompt: "fix it", userKey: "U-alice", requester: ALICE, prepare: async () => ({ repo: widgets }) };
+    await expect(runner.continueSession("sess_prepared_repo", opts)).rejects.toThrow(/can't push to acme\/widgets/);
+    expect(checked, "the repository prepare returned is the one checked").toEqual([{ requester: ALICE, repo: "acme/widgets" }]);
+    expect(registry.status("sess_prepared_repo")).toBe("errored");
+  } finally {
+    setGitHubApp(null);
   }
 });

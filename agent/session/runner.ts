@@ -77,6 +77,8 @@ export interface TurnOpts {
   requester: Requester;
   /** Repo this session is bound to; checked out before the turn runs. */
   repo?: RepoSpec;
+  /** Settles the turn before it runs, given the session id: answer with text instead of the model, or run on a repository. */
+  prepare?: (instanceId: string) => Promise<{ reply: string } | { repo: RepoSpec }>;
   /** Descriptive metadata for the conversation-review list. */
   meta?: SessionMeta;
   /**
@@ -306,6 +308,11 @@ export class SessionRunner {
    * render reads it synchronously — see agents/session-env.ts.
    */
   private async runTurn(instanceId: string, opts: TurnOpts, hooks?: TurnHooks): Promise<void> {
+    if (opts.prepare) {
+      const prepared = await this.prepareTurn(instanceId, opts.prepare, hooks);
+      if ("reply" in prepared) return;
+      opts = { ...opts, prepare: undefined, repo: prepared.repo };
+    }
     this.registry.setStatus(instanceId, "running");
 
     // BEFORE any of the work below, because this is what `failTurn` needs to
@@ -526,6 +533,28 @@ export class SessionRunner {
     } finally {
       clearTimeout(notify);
     }
+  }
+
+  /** Run `prepare`; when it answers with text, publish that as a complete run with no model call. */
+  private async prepareTurn(
+    instanceId: string,
+    prepare: NonNullable<TurnOpts["prepare"]>,
+    hooks?: TurnHooks,
+  ): Promise<{ reply: string } | { repo: RepoSpec }> {
+    const translator = this.sessions.get(instanceId)?.translator ?? new Translator({ includeRawEvent: false });
+    this.sessions.set(instanceId, { translator, hooks, usage: emptyUsage(), turns: 0, model: null, startedAt: Date.now() });
+    let prepared: { reply: string } | { repo: RepoSpec };
+    try {
+      prepared = await prepare(instanceId);
+    } catch (e) {
+      this.failTurn(instanceId, (e as Error).message);
+      throw e;
+    }
+    if ("reply" in prepared) {
+      for (const event of translator.replyRun(instanceId, prepared.reply)) this.emit(instanceId, event);
+      this.registry.setStatus(instanceId, "finished");
+    }
+    return prepared;
   }
 
   /** Record an event and hand it to the live listener, as the failure path does. */

@@ -326,6 +326,7 @@ npm test                                       # or: npm run test:ui
 | `repo-access.spec.ts` | A person in chat needs push access to the repository (signed in through the app, cached five minutes); not signed in gets a private sign-in link; a room task skips the check; the check sits in `work on`, the runner, `checkout_repo` and `open_pull_request`; pull request bodies credit who asked |
 | `thread-context.spec.ts` | A Slack mention reads the thread in; an empty first read is retried (bounded), capped, and degrades when unavailable |
 | `native-router.spec.ts` | Native prompt dispatch is refused; a context-less render still selects the sandbox |
+| `work-on-web.spec.ts` | `work on` in the web app binds the repository with no model turn, and keeps one repository per conversation |
 | `background-turn.spec.ts` | `POST /sessions` returns before the turn settles; a pre-dispatch failure still reports |
 | `chat-brevity.spec.ts` | Slack gets the brevity instruction, the browser does not, and it survives follow-ups |
 | `shell-quote.spec.ts` | POSIX quoting survives the real shell; the `JSON.stringify` bug it replaces |
@@ -598,11 +599,16 @@ for `getThreadHistory`, so the messages are sorted oldest-first on the protobuf
 `timestamp` they all carry, and fall back to the platform's order only when
 none is supplied.
 
-**One thread = one task = one repo.** In a thread, bind the repo once:
+**One thread = one task = one repo.** In a thread or a web chat, bind the repo once:
 
 ```
 work on owner/repo        (or: /work owner/repo)
+work on owner/repo, fix the flaky login test
 ```
+
+With an instruction after the repository, Ada binds it first, then runs the
+instruction on it. Prose such as "work on the tests" is an ordinary message.
+Slack and the web app share the parser and the binding (`agent/session/work-on.ts`).
 
 Ada clones it into that thread's workspace and reuses the checkout across turns
 (your work-in-progress is kept between messages — it is *not* reset). To work on
@@ -970,7 +976,8 @@ asking before she works in one (`agent/auth/repo-access.ts`):
   requires `permissions.push`. The answer is cached per person and repository
   for five minutes (`ACCESS_TTL_MS`). The check runs on `work on`, before the
   runner clones a bound repository, in `checkout_repo`, and in
-  `open_pull_request`.
+  `push_branch` and `open_pull_request`. A person's turn gives the shell no
+  GitHub token, so a plain `git push` can't skip the check.
 - **Not signed in:** Ada replies with a sign-in link from the SDK. She sends it
   only where the person alone sees it (a DM, or the web app); in a channel she
   asks them to send `sign in github` in a DM.

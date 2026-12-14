@@ -1,0 +1,84 @@
+/** `work on owner/repo`: binds a conversation to one repository, for every chat surface. */
+
+import { getGitHubApp, RepoNotInstalledError } from "../auth/github-app.ts";
+import type { Requester } from "../auth/repo-access.ts";
+import type { Store } from "../store/store.ts";
+import { parseRepoSpec, type RepoSpec } from "./repo.ts";
+
+const REPO_NS = "conv_repo";
+
+export const WORK_ON_USAGE =
+  "Tell me which repo to work on in this thread: `work on owner/repo`. " +
+  "One repo per thread. Start a new thread for a different repo or task.";
+
+export interface WorkOn {
+  /** The repository named, or null for the bare command (answer with usage). */
+  spec: RepoSpec | null;
+  /** An instruction after the repository, run once the binding succeeds. */
+  rest: string;
+}
+
+/** `work on owner/repo`, optionally followed by an instruction; undefined for any other message. */
+export function parseWorkOn(text: string): WorkOn | undefined {
+  const m = text.trim().match(/^\/?work(?:\s+on)?(?:\s+(\S+?)[,;:]?(?=\s|$))?(?:\s+([\s\S]*))?$/i);
+  if (!m) return undefined;
+  const spec = m[1] ? parseRepoSpec(m[1]) : null;
+  const rest = (m[2] ?? "").trim();
+  if (!spec && rest) return undefined;
+  return { spec, rest };
+}
+
+export async function boundRepo(store: Store, conversationId: string): Promise<RepoSpec | undefined> {
+  return ((await store.kvGet(REPO_NS, conversationId)) as RepoSpec | null) ?? undefined;
+}
+
+export async function unbindRepo(store: Store, conversationId: string): Promise<void> {
+  await store.kvDelete(REPO_NS, conversationId);
+}
+
+/** Why the app can't work on `spec`, or null when it can or GitHub can't say. */
+export async function repoRefusal(spec: RepoSpec): Promise<string | null> {
+  const github = getGitHubApp();
+  if (!github) return null;
+  try {
+    await github.tokenFor(spec);
+    return null;
+  } catch (err) {
+    return err instanceof RepoNotInstalledError ? err.message : null;
+  }
+}
+
+export type Binding = { ok: true; spec: RepoSpec; message: string } | { ok: false; message: string };
+
+/** Bind the conversation to `spec` if allowed, with the reply for the person. */
+export async function bindRepo(opts: {
+  store: Store;
+  conversationId: string;
+  spec: RepoSpec | null;
+  requester: Requester;
+}): Promise<Binding> {
+  const { store, conversationId, spec } = opts;
+  if (!spec) return { ok: false, message: WORK_ON_USAGE };
+  const existing = await boundRepo(store, conversationId);
+  if (existing && (existing.owner !== spec.owner || existing.repo !== spec.repo)) {
+    return {
+      ok: false,
+      message:
+        `This thread is already working on \`${existing.owner}/${existing.repo}\`. ` +
+        `One repo per thread. Start a **new** thread to work on \`${spec.owner}/${spec.repo}\`.`,
+    };
+  }
+  const refusal = await repoRefusal(spec);
+  if (refusal) return { ok: false, message: refusal };
+  const github = getGitHubApp();
+  if (github) {
+    const access = await github.checkAccess(opts.requester, spec);
+    if (!access.ok) return { ok: false, message: access.message };
+  }
+  await store.kvPut(REPO_NS, conversationId, spec);
+  return {
+    ok: true,
+    spec,
+    message: `This thread is now working on \`${spec.owner}/${spec.repo}\`. Ask me to read code, make changes, or open a PR.`,
+  };
+}

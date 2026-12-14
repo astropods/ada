@@ -30,17 +30,17 @@
 
 import type { AgentAdapter, StreamHooks, StreamOptions } from "@astropods/adapter-core";
 import { EventType } from "../types/agui.ts";
-import { parseRepoSpec, type RepoSpec } from "../session/repo.ts";
+import type { RepoSpec } from "../session/repo.ts";
+import { bindRepo, boundRepo, parseWorkOn } from "../session/work-on.ts";
 import type { SessionRunner } from "../session/runner.ts";
 import { checkUploadLimits } from "../session/uploads.ts";
 import type { Store } from "../store/store.ts";
-import { getGitHubApp, githubConfigError, RepoNotInstalledError, SETUP_PATH } from "../auth/github-app.ts";
+import { getGitHubApp, githubConfigError, SETUP_PATH } from "../auth/github-app.ts";
 import { resolveBaseUrl } from "../auth/base-url.ts";
 import { getServerSecret, buildWatchUrl } from "../auth/connect.ts";
 import { readAttachments } from "./attachments.ts";
 import { SIGN_IN_DIRECTIVE, type Requester } from "../auth/repo-access.ts";
 
-const REPO_NS = "conv_repo"; // conversationId -> { owner, repo } bound to this thread
 const THREAD_CTX_NS = "conv_thread_ctx"; // conversationId -> {done} | {attempts}
 
 /**
@@ -79,6 +79,7 @@ const ADVERTISED_TOOLS = [
   { name: "grep", title: "Search contents", description: "Search file contents by pattern.", type: "function" },
   { name: "glob", title: "Find files", description: "Find files by path pattern.", type: "function" },
   { name: "checkout_repo", title: "Check out repo", description: "Clone a GitHub repository into the workspace.", type: "function" },
+  { name: "push_branch", title: "Push branch", description: "Push a branch as Ada's GitHub App.", type: "function" },
   { name: "open_pull_request", title: "Open pull request", description: "Open a pull request as Ada's GitHub App.", type: "function" },
 ];
 
@@ -86,7 +87,7 @@ type Directive =
   | { kind: "connect" }
   | { kind: "setup"; org?: string }
   | { kind: "whoami" }
-  | { kind: "work"; spec: RepoSpec | null };
+  | { kind: "work"; spec: RepoSpec | null; rest: string };
 
 /** Parse a whole-message directive, or null if the message isn't one. */
 function parseDirective(prompt: string): Directive | null {
@@ -100,10 +101,8 @@ function parseDirective(prompt: string): Directive | null {
   if (["connect-github", "connect github", SIGN_IN_DIRECTIVE, "sign in"].includes(lower)) return { kind: "connect" };
   const setup = t.match(/^\/?setup-github(?:\s+(\S+))?\s*$/i);
   if (setup) return { kind: "setup", org: setup[1] };
-  // `work on <repo>` or `/work <repo>` — bind this thread to a repo.
-  const work = t.match(/^\/?work(?:\s+on)?\s+(\S+)\s*$/i);
-  if (work) return { kind: "work", spec: parseRepoSpec(work[1]) };
-  if (/^\/?work(\s+on)?\s*$/i.test(t)) return { kind: "work", spec: null }; // usage
+  const work = parseWorkOn(t);
+  if (work) return { kind: "work", ...work };
   return null;
 }
 
@@ -205,18 +204,6 @@ export function messagingRequester(options: StreamOptions): Requester {
   };
 }
 
-/** Why the app can't work on `spec`, or null when it can or GitHub can't say. */
-async function repoRefusal(spec: RepoSpec): Promise<string | null> {
-  const github = getGitHubApp();
-  if (!github) return null;
-  try {
-    await github.tokenFor(spec);
-    return null;
-  } catch (err) {
-    return err instanceof RepoNotInstalledError ? err.message : null;
-  }
-}
-
 /** One line on the GitHub App's state, for `whoami` and `connect github`. */
 async function githubSummary(): Promise<string> {
   const github = getGitHubApp();
@@ -267,7 +254,7 @@ export class AdaMessagingAdapter implements AgentAdapter {
   }
 
   private async boundRepo(conversationId: string): Promise<RepoSpec | undefined> {
-    return ((await this.store.kvGet(REPO_NS, conversationId)) as RepoSpec | null) ?? undefined;
+    return boundRepo(this.store, conversationId);
   }
 
   /** Handle a directive (whoami / connect / setup / work): validate, reply, no LLM run. */
@@ -302,46 +289,20 @@ export class AdaMessagingAdapter implements AgentAdapter {
     }
 
     if (directive.kind === "work") {
-      if (!directive.spec) {
-        reply(
-          "Tell me which repo to work on in this thread: `work on owner/repo`. " +
-            "One repo per thread — start a new thread for a different repo/task.",
-        );
-        return;
-      }
-      const spec = directive.spec;
-      const existing = await this.boundRepo(options.conversationId);
-      if (existing && (existing.owner !== spec.owner || existing.repo !== spec.repo)) {
-        reply(
-          `This thread is already working on \`${existing.owner}/${existing.repo}\`. ` +
-            `One repo per thread — start a **new** thread to work on \`${spec.owner}/${spec.repo}\`.`,
-        );
-        return;
-      }
-      const refusal = await repoRefusal(spec);
-      if (refusal) {
-        reply(refusal);
-        return;
-      }
-      const github = getGitHubApp();
-      if (github) {
-        const access = await github.checkAccess(messagingRequester(options), spec);
-        if (!access.ok) {
-          reply(access.message);
-          return;
-        }
-      }
-      // Record the binding; the runner clones it on the next turn (and reports
-      // a clone failure there, where it can be surfaced with the turn).
-      await this.store.kvPut(REPO_NS, options.conversationId, spec);
-      reply(
-        `This thread is now working on \`${spec.owner}/${spec.repo}\` — ` +
-          `ask me to read code, make changes, or open a PR.`,
-      );
+      reply((await this.bind(directive, options)).message);
       return;
     }
 
     reply(await this.signInReply(options));
+  }
+
+  private bind(directive: Extract<Directive, { kind: "work" }>, options: StreamOptions) {
+    return bindRepo({
+      store: this.store,
+      conversationId: options.conversationId,
+      spec: directive.spec,
+      requester: messagingRequester(options),
+    });
   }
 
   /** The reply to `sign in github`: a sign-in link, sent only where the sender alone sees it. */
@@ -540,7 +501,14 @@ export class AdaMessagingAdapter implements AgentAdapter {
     }
 
     const directive = parseDirective(prompt);
-    if (directive) {
+    if (directive?.kind === "work" && directive.rest) {
+      const binding = await this.bind(directive, options);
+      if (!binding.ok) {
+        hooks.onChunk(binding.message);
+        hooks.onFinish();
+        return;
+      }
+    } else if (directive) {
       await this.runDirective(directive, hooks, options);
       return;
     }

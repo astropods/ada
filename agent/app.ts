@@ -43,7 +43,8 @@ import { Translator } from "./translate/translator.ts";
 import { describeAuth } from "./config/model.ts";
 import { bodyLimit } from "hono/body-limit";
 import { SessionRegistry } from "./session/registry.ts";
-import { SessionRunner } from "./session/runner.ts";
+import { SessionRunner, type TurnOpts } from "./session/runner.ts";
+import { bindRepo, boundRepo, parseWorkOn, unbindRepo } from "./session/work-on.ts";
 import { startWorkspaceGc } from "./session/workspace.ts";
 import {
   checkUploadLimits,
@@ -521,6 +522,20 @@ const turnBodyLimit = bodyLimit({
   onError: (c) => c.text("attachments too large", 413),
 });
 
+/** A `work on` message binds the session's repository first; any other turn runs on the one bound. */
+async function webTurn(sessionId: string | null, prompt: string, requester: Requester): Promise<Pick<TurnOpts, "prepare" | "repo">> {
+  const work = parseWorkOn(prompt);
+  if (work) {
+    return {
+      prepare: async (conversationId) => {
+        const binding = await bindRepo({ store, conversationId, spec: work.spec, requester });
+        return binding.ok && work.rest ? { repo: binding.spec } : { reply: binding.message };
+      },
+    };
+  }
+  return { repo: sessionId ? await boundRepo(store, sessionId) : undefined };
+}
+
 app.post("/sessions", turnBodyLimit, async (c) => {
   // Resolve + authorize the caller the same way the sidecar does; the GitHub
   // token is keyed by the resolved platform id so git/gh act as the same
@@ -533,12 +548,14 @@ app.post("/sessions", turnBodyLimit, async (c) => {
   const req = await readTurnRequest(c);
   if ("error" in req) return c.text(req.error, 400);
   try {
+    const requester = browserRequester(id);
     const sessionId = await runner.startSession({
       prompt: req.prompt,
       uploads: req.uploads,
       userKey: id.userKey,
       userId: id.userId ?? undefined,
-      requester: browserRequester(id),
+      requester,
+      ...(await webTurn(null, req.prompt, requester)),
       meta: { kind: "browser", userId: id.userKey, title: req.prompt.slice(0, DEFAULT_TITLE_LEN) },
       // Answer as soon as the session exists; the turn streams over SSE. This
       // used to await the whole turn, so the client only got its id once there
@@ -587,12 +604,14 @@ app.post("/sessions/:id/messages", turnBodyLimit, async (c) => {
       release();
       return c.text(req.error, 400);
     }
+    const requester = browserRequester(id);
     await runner.continueSession(sessionId, {
       prompt: req.prompt,
       uploads: req.uploads,
       userKey: id.userKey,
       userId: id.userId ?? undefined,
-      requester: browserRequester(id),
+      requester,
+      ...(await webTurn(sessionId, req.prompt, requester)),
       // Same reasoning as POST /sessions: a follow-up turn is just as long, and
       // the client is already watching the stream this will arrive on.
       background: true,
@@ -616,6 +635,7 @@ app.delete("/sessions/:id", async (c) => {
   // this API does, so it takes the same ownership gate as reading.
   if (!maySession(sessionId, id)) return c.text("forbidden", 403);
   const existed = await runner.delete(sessionId);
+  await unbindRepo(store, sessionId);
   return c.body(null, existed ? 204 : 404);
 });
 
