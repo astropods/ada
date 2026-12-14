@@ -41,7 +41,7 @@ import { remote } from "../session/remote-sandbox.ts";
 import { astro } from "../session/astro-sandbox.ts";
 import type { AgentProps } from "@flue/runtime";
 import { getSessionEnv } from "./session-env.ts";
-import { checkoutRepo } from "./tools.ts";
+import { checkoutRepo, openPullRequest } from "./tools.ts";
 import { registerProviders } from "../config/model.ts";
 import { githubPromptGuidance } from "../github-guidance.ts";
 import { injectRepoRules } from "./repo-rules.ts";
@@ -149,7 +149,10 @@ export function Ada({ id }: AgentProps) {
   // Authenticated cloning is a tool rather than a bare `git clone` so the token
   // is applied server-side: the model names a repo, it never handles a
   // credential and cannot redirect one to an arbitrary host.
-  if (env.githubConnected) useTool(checkoutRepo(id));
+  if (env.githubConnected) {
+    useTool(checkoutRepo(id));
+    useTool(openPullRequest(id));
+  }
 
   /* ---------------- secure-by-default, in three layers ----------------
    *

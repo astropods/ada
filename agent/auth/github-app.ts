@@ -21,6 +21,7 @@ import {
 } from "@astropods/github-appsdk";
 import type { RepoSpec } from "../session/repo.ts";
 import { resolveBaseUrl } from "./base-url.ts";
+import { createRepoAccess, type AccessVerdict, type Requester } from "./repo-access.ts";
 
 export const SETUP_PATH = "/github-app";
 
@@ -132,6 +133,18 @@ export interface AdaGitHubApp {
   /** The installation token, once the app covers `spec`. */
   tokenFor(spec: RepoSpec): Promise<string>;
   repositories(): Promise<InstallationRepos>;
+  /** Whether `requester` may have Ada work in `spec`: push access for a person, always for a room task. */
+  checkAccess(requester: Requester | undefined, spec: RepoSpec): Promise<AccessVerdict>;
+  /** Opens a pull request as the app. */
+  createPullRequest(spec: RepoSpec, pr: PullRequestInput): Promise<{ number: number; url: string }>;
+}
+
+export interface PullRequestInput {
+  head: string;
+  base?: string;
+  title: string;
+  body: string;
+  draft?: boolean;
 }
 
 export interface GitHubAppDeps {
@@ -158,9 +171,11 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
     publicUrl: config.publicUrl,
     authorize: deps.authorize,
     basePath: SETUP_PATH,
+    userSignIn: true,
     fetch: fetchImpl,
     now,
   });
+  const access = createRepoAccess({ users: sdk.users, fetch: fetchImpl, now });
 
   const setupUrl = `${config.publicUrl}${SETUP_PATH}`;
   const sameOwner = (login: string) => login.toLowerCase() === config.owner.toLowerCase();
@@ -192,16 +207,23 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
   }
 
   async function ghGet<T>(path: string, token: string): Promise<T> {
+    return ghCall<T>("GET", path, token);
+  }
+
+  async function ghCall<T>(method: string, path: string, token: string, body?: unknown): Promise<T> {
     const res = await fetchImpl(`${API_URL}${path}`, {
+      method,
+      body: body === undefined ? undefined : JSON.stringify(body),
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "ada",
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       signal: AbortSignal.timeout(15_000),
     });
-    if (!res.ok) throw new Error(`GitHub ${path}: HTTP ${res.status}`);
+    if (!res.ok) throw new Error(`GitHub ${method} ${path}: HTTP ${res.status}`);
     return (await res.json()) as T;
   }
 
@@ -296,6 +318,20 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
     return coveredRepos(await installationToken(), true);
   }
 
+  async function createPullRequest(spec: RepoSpec, pr: PullRequestInput): Promise<{ number: number; url: string }> {
+    const token = await tokenFor(spec);
+    const path = `/repos/${encodeURIComponent(spec.owner)}/${encodeURIComponent(spec.repo)}`;
+    const base = pr.base || (await ghGet<{ default_branch: string }>(path, token)).default_branch;
+    const created = await ghCall<{ number: number; html_url: string }>("POST", `${path}/pulls`, token, {
+      head: pr.head,
+      base,
+      title: pr.title,
+      body: pr.body,
+      draft: pr.draft ?? false,
+    });
+    return { number: created.number, url: created.html_url };
+  }
+
   return {
     owner: config.owner,
     sdk,
@@ -304,6 +340,8 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
     forTurn,
     tokenFor,
     repositories,
+    checkAccess: (requester, spec) => access.check(requester, spec),
+    createPullRequest,
   };
 }
 
@@ -327,7 +365,11 @@ export function configureGitHubApp(deps: GitHubAppDeps, env: NodeJS.ProcessEnv =
     return `off, ${configError}`;
   }
   const source = config.credentials ? "brought credentials" : `setup page at ${config.publicUrl}${SETUP_PATH}`;
-  return `GitHub App on ${config.owner} (${source})`;
+  const signIn =
+    config.credentials && !config.credentials.clientSecret
+      ? "chat users can't sign in until GITHUB_APP_CLIENT_SECRET is set, so they can't work on repositories"
+      : `chat users sign in through ${config.publicUrl}${SETUP_PATH}/user/callback`;
+  return `GitHub App on ${config.owner} (${source}); ${signIn}`;
 }
 
 export function getGitHubApp(): AdaGitHubApp | null {

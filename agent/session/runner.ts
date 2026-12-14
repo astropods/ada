@@ -47,6 +47,7 @@ import {
 } from "./uploads.ts";
 import { resolveModel, sandboxEnv } from "../config/model.ts";
 import { getGitHubApp, type TurnGitHub } from "../auth/github-app.ts";
+import { RepoAccessDeniedError, type Requester } from "../auth/repo-access.ts";
 import { runLimiter } from "../concurrency.ts";
 import {
   addTurnUsage,
@@ -72,6 +73,8 @@ export interface TurnOpts {
   userKey: string;
   /** Resolved platform id for tracing (undefined in local dev → "anonymous"). */
   userId?: string;
+  /** Who asked: a person in chat, or a room task. */
+  requester: Requester;
   /** Repo this session is bound to; checked out before the turn runs. */
   repo?: RepoSpec;
   /** Descriptive metadata for the conversation-review list. */
@@ -346,6 +349,10 @@ export class SessionRunner {
     const cwd = await this.workspaceFor(instanceId);
     const githubApp = getGitHubApp();
     const github: TurnGitHub = githubApp ? await githubApp.forTurn(opts.repo) : {};
+    if (githubApp && opts.repo) {
+      const access = await githubApp.checkAccess(opts.requester, opts.repo);
+      if (!access.ok) throw new RepoAccessDeniedError(access.message);
+    }
     const githubToken = github.token;
     const gitIdentity = github.gitIdentity;
 
@@ -443,6 +450,7 @@ export class SessionRunner {
       githubApp: github.app,
       repo: opts.repo,
       userId: opts.userId,
+      requester: opts.requester,
     });
 
     // Hold a concurrency slot so N live threads don't run N agent loops and

@@ -66,6 +66,8 @@ import {
   type AppStatusSummary,
 } from "./auth/github-app.ts";
 import { isAdmin, adminListConfigured, describeAdmin } from "./auth/setup.ts";
+import type { Requester } from "./auth/repo-access.ts";
+import { resolveBaseUrl } from "./auth/base-url.ts";
 import { buildWatchUrl, getServerSecret, verifyLinkClaims, WATCH_TTL_MS } from "./auth/connect.ts";
 import { Authorizer, oidcIdentity, oidcEmail, tokenKind, type AuthzResult } from "./auth/authz.ts";
 import { SSE_HEADERS, frameLogged, sseHeartbeat, parseLastEventId } from "./transport/sse.ts";
@@ -227,6 +229,14 @@ async function resolveIdentity(c: Ctx): Promise<Identity> {
   // Prefer the resolved platform id; fall back to the cookie for local dev /
   // anonymous so those requests still have a stable per-browser token key.
   return { allowed: true, userKey: userId ?? ensureUid(c), userId, email };
+}
+
+/** The person a browser turn is for, keyed as chat keys them so one sign-in serves both. */
+function browserRequester(id: Identity): Requester {
+  const who = id.userId
+    ? `Astropods user ${id.userId}${id.email ? ` (${id.email})` : ""}`
+    : `anonymous browser ${id.userKey}`;
+  return { kind: "person", key: id.userKey, label: `${who} in Ada's web app at ${resolveBaseUrl()}`, private: true };
 }
 
 /** Admin gate: an admin email, or no admin list configured. */
@@ -528,6 +538,7 @@ app.post("/sessions", turnBodyLimit, async (c) => {
       uploads: req.uploads,
       userKey: id.userKey,
       userId: id.userId ?? undefined,
+      requester: browserRequester(id),
       meta: { kind: "browser", userId: id.userKey, title: req.prompt.slice(0, DEFAULT_TITLE_LEN) },
       // Answer as soon as the session exists; the turn streams over SSE. This
       // used to await the whole turn, so the client only got its id once there
@@ -581,6 +592,7 @@ app.post("/sessions/:id/messages", turnBodyLimit, async (c) => {
       uploads: req.uploads,
       userKey: id.userKey,
       userId: id.userId ?? undefined,
+      requester: browserRequester(id),
       // Same reasoning as POST /sessions: a follow-up turn is just as long, and
       // the client is already watching the stream this will arrive on.
       background: true,

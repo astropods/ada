@@ -1,0 +1,359 @@
+import { test, expect } from "@playwright/test";
+import { SignInRequiredError, type GitHubAppUsers } from "@astropods/github-appsdk";
+import type { StreamHooks, StreamOptions } from "@astropods/adapter-core";
+import { setGitHubApp, type AdaGitHubApp } from "../agent/auth/github-app.ts";
+import { ACCESS_TTL_MS, createRepoAccess, type Requester } from "../agent/auth/repo-access.ts";
+import { getSessionEnv, setSessionEnv } from "../agent/agents/session-env.ts";
+import { checkoutRepo, openPullRequest } from "../agent/agents/tools.ts";
+import { AdaMessagingAdapter, messagingRequester } from "../agent/messaging/adapter.ts";
+import { SessionRegistry } from "../agent/session/registry.ts";
+import { SessionRunner, type TurnOpts } from "../agent/session/runner.ts";
+import { InMemoryResultStore } from "../agent/persistence/results.ts";
+import { InMemoryStore } from "../agent/store/store.ts";
+import { appWith, config, fakeGitHub, installedRoutes, type Reply } from "./fake-github.ts";
+
+const ALICE: Requester = { kind: "person", key: "U-alice", label: "Astropods user U-alice", private: true };
+const ROOM: Requester = { kind: "room", roomTaskId: "rt_1", onBehalfOf: { kind: "user", id: "user-1" } };
+
+/** Signed-in people by key, with the user token each holds. */
+function fakeUsers(signedIn: Record<string, { login: string; token: string }>) {
+  const signInLinks: Array<{ key: string; label?: string }> = [];
+  const users: GitHubAppUsers = {
+    async signInUrl(key, options) {
+      signInLinks.push({ key, label: options?.label });
+      return `https://github.com/login/oauth/authorize?state=for-${key}`;
+    },
+    async token(key) {
+      const user = signedIn[key];
+      if (!user) throw new SignInRequiredError(key);
+      return user.token;
+    },
+    async get(key) {
+      const user = signedIn[key];
+      return user ? { login: user.login, id: 1 } : null;
+    },
+    async signOut() {
+      return { signedOut: false, revoked: true };
+    },
+  };
+  return { users, signInLinks };
+}
+
+function repoRoute(push: boolean): Record<string, Reply> {
+  return { "GET /repos/acme/widgets": { body: { full_name: "acme/widgets", permissions: { push, pull: true } } } };
+}
+
+function accessWith(push: boolean, signedIn = { "U-alice": { login: "alice", token: "ghu_alice" } }) {
+  let clock = 1_000_000;
+  const github = fakeGitHub(repoRoute(push));
+  const { users, signInLinks } = fakeUsers(signedIn);
+  const access = createRepoAccess({ users, fetch: github.impl, now: () => clock });
+  return { access, calls: github.calls, signInLinks, advance: (ms: number) => (clock += ms) };
+}
+
+const widgets = { owner: "acme", repo: "widgets" };
+
+test("a person who can push to the repository is allowed, checked with their own token", async () => {
+  const { access, calls } = accessWith(true);
+
+  expect(await access.check(ALICE, widgets)).toEqual({ ok: true, login: "alice" });
+  expect(calls[0], "the repository is read as the person, not as the app").toMatchObject({
+    path: "/repos/acme/widgets",
+    auth: "ghu_alice",
+  });
+});
+
+test("a person without push access is refused, naming the repository", async () => {
+  const { access } = accessWith(false);
+
+  const verdict = await access.check(ALICE, widgets);
+
+  expect(verdict.ok).toBe(false);
+  expect(!verdict.ok && verdict.message).toContain("can't push to acme/widgets");
+  expect(!verdict.ok && verdict.message, "says which GitHub account was checked").toContain("alice");
+});
+
+test("a person who isn't signed in gets a sign-in link labeled with who it is for", async () => {
+  const { access, calls, signInLinks } = accessWith(true, {});
+
+  const verdict = await access.check(ALICE, widgets);
+
+  expect(!verdict.ok && verdict.message).toContain("https://github.com/login/oauth/authorize?state=for-U-alice");
+  expect(signInLinks, "the confirm page shows the stable ID and where it comes from").toEqual([
+    { key: "U-alice", label: "Astropods user U-alice" },
+  ]);
+  expect(calls, "GitHub is not asked about the repository without a user token").toHaveLength(0);
+});
+
+test("in a shared channel a person who isn't signed in is told to DM, and no link is minted", async () => {
+  const { access, signInLinks } = accessWith(true, {});
+
+  const verdict = await access.check({ ...ALICE, private: false }, widgets);
+
+  expect(!verdict.ok && verdict.message).toContain("direct message");
+  expect(!verdict.ok && verdict.message, "a link in a channel could be used by anyone in it").not.toContain(
+    "oauth/authorize",
+  );
+  expect(signInLinks).toHaveLength(0);
+});
+
+test("a room task skips the per-person check and never calls GitHub", async () => {
+  const { access, calls, signInLinks } = accessWith(false, {});
+
+  expect(await access.check(ROOM, widgets)).toEqual({ ok: true });
+  expect(calls, "room authorization already decided who may assign the work").toHaveLength(0);
+  expect(signInLinks).toHaveLength(0);
+});
+
+test("a turn with no known requester is refused", async () => {
+  const { access } = accessWith(true);
+
+  const verdict = await access.check(undefined, widgets);
+
+  expect(verdict.ok, "an unattributed request must not ride on the app's access").toBe(false);
+});
+
+test("the answer is cached per person and repository for a few minutes", async () => {
+  const { access, calls, advance } = accessWith(true, {
+    "U-alice": { login: "alice", token: "ghu_alice" },
+    "U-bob": { login: "bob", token: "ghu_bob" },
+  });
+
+  await access.check(ALICE, widgets);
+  await access.check(ALICE, { owner: "ACME", repo: "Widgets" });
+  expect(calls, "a second ask for the same repository is answered from the cache").toHaveLength(1);
+
+  await access.check({ ...ALICE, key: "U-bob" }, widgets);
+  expect(calls, "another person is checked on their own").toHaveLength(2);
+
+  advance(ACCESS_TTL_MS + 1);
+  await access.check(ALICE, widgets);
+  expect(calls, "an expired answer is checked again, so a revoked grant takes effect").toHaveLength(3);
+});
+
+/* Wiring: the check sits in front of every path that works in a repository. */
+
+/** The real app, with its people check swapped for one backed by `fakeUsers`. */
+function appWithPeople(push: boolean, signedIn: Record<string, { login: string; token: string }>, extra: Record<string, Reply> = {}) {
+  const { app, calls } = appWith({ ...installedRoutes(() => ["acme/widgets"]), ...repoRoute(push), ...extra });
+  const checked: Array<{ requester?: Requester; repo: string }> = [];
+  const access = createRepoAccess({ users: fakeUsers(signedIn).users, fetch: fakeGitHub(repoRoute(push)).impl });
+  const wired: AdaGitHubApp = {
+    ...app,
+    checkAccess: (requester, spec) => {
+      checked.push({ requester, repo: `${spec.owner}/${spec.repo}` });
+      return access.check(requester, spec);
+    },
+  };
+  return { app: wired, calls, checked };
+}
+
+function recordingSandbox() {
+  const execs: string[] = [];
+  return {
+    execs,
+    sandbox: {
+      exists: async () => false,
+      exec: async (command: string) => {
+        execs.push(command);
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    },
+  };
+}
+
+function withRequester(sessionId: string, requester: Requester) {
+  setSessionEnv(sessionId, { ...getSessionEnv(sessionId), requester });
+}
+
+test("checkout_repo refuses a person without push access before cloning", async () => {
+  const { app, checked } = appWithPeople(false, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  try {
+    withRequester("sess_access_checkout", ALICE);
+    const { sandbox, execs } = recordingSandbox();
+    const run = checkoutRepo("sess_access_checkout").run as unknown as (ctx: unknown) => Promise<unknown>;
+
+    await expect(run({ data: { repo: "acme/widgets" }, log: { info() {} }, harness: { sandbox } })).rejects.toThrow(
+      /can't push to acme\/widgets/,
+    );
+    expect(checked, "the tool checks the person the turn is for").toEqual([{ requester: ALICE, repo: "acme/widgets" }]);
+    expect(execs, "nothing is cloned for a refused person").toHaveLength(0);
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("the runner refuses a bound repository for a person without push access, before the turn runs", async () => {
+  const { app, checked } = appWithPeople(false, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  try {
+    const registry = new SessionRegistry();
+    const runner = new SessionRunner(registry, new InMemoryStore(), new InMemoryResultStore());
+    const opts: TurnOpts = { prompt: "fix it", userKey: "U-alice", requester: ALICE, repo: widgets };
+
+    await expect(runner.continueSession("sess_access_runner", opts)).rejects.toThrow(/can't push to acme\/widgets/);
+    expect(checked).toEqual([{ requester: ALICE, repo: "acme/widgets" }]);
+    expect(registry.status("sess_access_runner")).toBe("errored");
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+/** A chat message through the adapter, with a runner that records each turn's options. */
+async function chat(text: string, options: Partial<StreamOptions> = {}, store = new InMemoryStore()) {
+  const turns: TurnOpts[] = [];
+  const runner = {
+    async continueSession(_id: string, opts: TurnOpts) {
+      turns.push(opts);
+    },
+  } as unknown as SessionRunner;
+  const chunks: string[] = [];
+  const hooks = {
+    onChunk: (t: string) => chunks.push(t),
+    onStatusUpdate() {},
+    onError() {},
+    onFinish() {},
+  } as unknown as StreamHooks;
+  const opts = { conversationId: "thread-access", userId: "U-alice", ...options } as StreamOptions;
+  await new AdaMessagingAdapter(store, runner).stream(text, hooks, opts);
+  return { reply: chunks.join(""), turns, store };
+}
+
+const signInConfig = {
+  ...config,
+  credentials: { ...config.credentials!, clientSecret: "secret" },
+};
+
+test("work on asks a person who isn't signed in to sign in, through the SDK, and binds nothing", async () => {
+  const { app } = appWith(installedRoutes(() => ["acme/widgets"]), signInConfig);
+  setGitHubApp(app);
+  try {
+    const { reply, turns, store } = await chat("work on acme/widgets");
+
+    expect(reply).toContain("Sign in to GitHub so I can check you can push to acme/widgets");
+    expect(reply, "the link is the SDK's GitHub sign-in for this app").toContain(
+      "https://github.com/login/oauth/authorize?client_id=Iv23.test",
+    );
+    expect(turns).toHaveLength(0);
+    expect(await store.kvGet("conv_repo", "thread-access"), "the thread stays unbound").toBeNull();
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("work on in a shared channel sends no sign-in link", async () => {
+  const { app } = appWith(installedRoutes(() => ["acme/widgets"]), signInConfig);
+  setGitHubApp(app);
+  try {
+    const { reply } = await chat("work on acme/widgets", {
+      platformContext: { messageId: "m1", channelId: "C1", eventKind: "EVENT_KIND_APP_MENTION" } as never,
+    });
+
+    expect(reply).toContain("direct message");
+    expect(reply, "everyone in the channel would see the link").not.toContain("oauth/authorize");
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("a turn on a bound repository is refused for a person without push access, and never reaches the runner", async () => {
+  const { app } = appWithPeople(false, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  try {
+    const store = new InMemoryStore();
+    await store.kvPut("conv_repo", "thread-access", widgets);
+
+    const { reply, turns } = await chat("fix the flaky test", {}, store);
+
+    expect(reply).toContain("can't push to acme/widgets");
+    expect(turns).toHaveLength(0);
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+const meshTask = {
+  messageId: "m1",
+  channelId: "rt-1",
+  platformData: {
+    mesh_kind: "task",
+    mesh_task_id: "t_1",
+    mesh_scope: "research",
+    mesh_data: '[{"room_task_id":"rt_1","inputs":[]}]',
+    mesh_metadata: '{"on_behalf_of":{"kind":"user","id":"user-1"}}',
+  },
+};
+
+test("a room task over the mesh binds and runs a repository without a person check", async () => {
+  const { app, checked } = appWithPeople(false, {});
+  setGitHubApp(app);
+  try {
+    const store = new InMemoryStore();
+    const bind = await chat("work on acme/widgets", { userId: "room:research", platformContext: meshTask as never }, store);
+    expect(bind.reply).toContain("now working on `acme/widgets`");
+
+    const { turns } = await chat("fix it", { userId: "room:research", platformContext: meshTask as never }, store);
+    expect(turns[0]?.requester, "the turn carries the room task and who it is for").toEqual(ROOM);
+    expect(checked.every((c) => c.requester?.kind === "room"), "no person was looked up").toBe(true);
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("a room-bound web chat is still a person, not a room task", () => {
+  const requester = messagingRequester({
+    conversationId: "c",
+    userId: "U-alice",
+    platformContext: { messageId: "m", channelId: "c", platformData: { mesh_scope: "research" } },
+  });
+
+  expect(requester.kind, "only the mesh adapter sets mesh_task_id; the web adapter sets mesh_scope too").toBe("person");
+});
+
+/* Attribution on the pull request body. */
+
+async function openPr(sessionId: string, requester: Requester, push = true) {
+  const pulls: unknown[] = [];
+  const { app } = appWithPeople(push, { "U-alice": { login: "alice", token: "ghu_alice" } }, {
+    "POST /repos/acme/widgets/pulls": { status: 201, body: { number: 7, html_url: "https://github.com/acme/widgets/pull/7" } },
+  });
+  const wired: AdaGitHubApp = {
+    ...app,
+    createPullRequest: async (spec, pr) => {
+      pulls.push(pr);
+      return app.createPullRequest(spec, pr);
+    },
+  };
+  setGitHubApp(wired);
+  try {
+    withRequester(sessionId, requester);
+    const run = openPullRequest(sessionId).run as unknown as (ctx: unknown) => Promise<{ output: unknown }>;
+    const result = await run({
+      data: { repo: "acme/widgets", head: "ada/fix", base: "main", title: "Fix it", body: "Fixes the flaky test." },
+    }).catch((e: Error) => ({ output: undefined, error: e }));
+    return { result, pulls: pulls as Array<{ body: string }> };
+  } finally {
+    setGitHubApp(null);
+  }
+}
+
+test("a pull request from chat names the person who asked, linked to their GitHub profile", async () => {
+  const { result, pulls } = await openPr("sess_pr_person", ALICE);
+
+  expect(result.output).toEqual({ number: 7, url: "https://github.com/acme/widgets/pull/7" });
+  expect(pulls[0].body).toBe("Fixes the flaky test.\n\n---\nRequested in chat by [@alice](https://github.com/alice).");
+});
+
+test("a pull request from a room names the room task and who it is on behalf of", async () => {
+  const { pulls } = await openPr("sess_pr_room", ROOM);
+
+  expect(pulls[0].body).toContain("Requested by room task `rt_1` on behalf of user `user-1`.");
+});
+
+test("open_pull_request refuses a person without push access and opens nothing", async () => {
+  const { result, pulls } = await openPr("sess_pr_denied", ALICE, false);
+
+  expect((result as { error?: Error }).error?.message).toContain("can't push to acme/widgets");
+  expect(pulls, "the write is never attempted").toHaveLength(0);
+});

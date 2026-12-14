@@ -86,7 +86,7 @@ inputs:
     datatype: string
     secret: true
     optional: true
-    description: "Optional: the app's client secret. Only user sign-in through the app needs it, which Ada doesn't use yet."
+    description: "Bring your own app: its client secret. Chat users sign in through the app so Ada can check they can push to a repository; without it, nobody in chat can work on one."
     display-as: short-text
   # Encrypts the app's state on the agent's /data disk (a created app's key, the
   # installation). 32 random bytes in base64: `openssl rand -base64 32`. Lose it

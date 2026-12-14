@@ -24,6 +24,7 @@ import type { AppSummary } from "../auth/github-app.ts";
 import { sandboxMode } from "../session/sandbox-mode.ts";
 import { sandboxHost } from "../session/remote-sandbox.ts";
 import type { RepoSpec } from "../session/repo.ts";
+import type { Requester } from "../auth/repo-access.ts";
 
 export interface SessionEnv {
   /** `useModel()` ref for this session, e.g. `astro-gateway/claude-opus-4-8`. */
@@ -59,6 +60,8 @@ export interface SessionEnv {
   repo?: RepoSpec;
   /** Messaging/platform identity that owns the session (telemetry attribution). */
   userId?: string;
+  /** Who asked for this turn: checked before Ada works in a repository, and credited on pull requests. */
+  requester?: Requester;
   /**
    * Where this conversation is being read.
    *

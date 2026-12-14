@@ -37,7 +37,11 @@ export function githubPromptGuidance(opts: {
     base +
     ` You ARE authenticated to GitHub as the app (GH_TOKEN is an installation token), and commits, ` +
     `pushes, pull requests and comments show as ${bot}. ` +
-    "Use `git`/`gh` normally: clone, create a branch, push, and open a PR with `gh pr create`. " +
+    "Use `git`/`gh` normally to clone, create a branch, and push. " +
+    "Open pull requests ONLY with the `open_pull_request` tool, never `gh pr create`: it checks that the person " +
+    "asking can push to the repository and credits them in the body. " +
+    "If `checkout_repo` or `open_pull_request` asks the person to sign in or says they can't push, " +
+    "pass that message on as it is and stop. Do not work around it. " +
     `Your access is limited to the repositories in ${owner} that the app is INSTALLED on. ` +
     "Do NOT fork: the app token cannot create forks and will get a 403. " +
     "If a `git push` or `gh` call returns 403 or 'not found', or `checkout_repo` says the app isn't installed, " +

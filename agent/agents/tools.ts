@@ -16,10 +16,34 @@
 import { defineTool } from "@flue/runtime";
 import * as v from "valibot";
 import { cloneCommand, parseRepoSpec } from "../session/repo.ts";
-import { setCheckoutDir } from "./session-env.ts";
-import { getGitHubApp, SETUP_PATH } from "../auth/github-app.ts";
+import { getSessionEnv, setCheckoutDir } from "./session-env.ts";
+import { getGitHubApp, SETUP_PATH, type AdaGitHubApp } from "../auth/github-app.ts";
+import { attribution, withAttribution } from "../auth/repo-access.ts";
+import type { RepoSpec } from "../session/repo.ts";
 import { resolveBaseUrl } from "../auth/base-url.ts";
 import { readRepoRules, renderRules, sandboxExec } from "./repo-rules.ts";
+
+/** The app, the repository and its token, once the person asking may push to it. */
+async function authorizedRepo(
+  instanceId: string,
+  repo: string,
+): Promise<{ github: AdaGitHubApp; spec: RepoSpec; token: string; login?: string }> {
+  const spec = parseRepoSpec(repo);
+  if (!spec) {
+    throw new Error(`"${repo}" is not a valid repository. Use the form owner/repo.`);
+  }
+  const github = getGitHubApp();
+  if (!github) {
+    throw new Error(
+      "GitHub isn't set up on this agent, so repositories are unreachable. " +
+        `An admin sets up Ada's GitHub App at ${resolveBaseUrl()}${SETUP_PATH}.`,
+    );
+  }
+  const token = await github.tokenFor(spec);
+  const access = await github.checkAccess(getSessionEnv(instanceId).requester, spec);
+  if (!access.ok) throw new Error(access.message);
+  return { github, spec, token, login: access.login };
+}
 
 /**
  * Clone (or reuse) a GitHub repository with the GitHub App's installation
@@ -51,18 +75,7 @@ export function checkoutRepo(instanceId: string) {
     // the agent could never reach.
     harness: true,
     async run({ data, log, harness }) {
-      const spec = parseRepoSpec(data.repo);
-      if (!spec) {
-        throw new Error(`"${data.repo}" is not a valid repository — use the form owner/repo.`);
-      }
-      const github = getGitHubApp();
-      if (!github) {
-        throw new Error(
-          "GitHub isn't set up on this agent, so repositories are unreachable. " +
-            `An admin sets up Ada's GitHub App at ${resolveBaseUrl()}${SETUP_PATH}.`,
-        );
-      }
-      const token = await github.tokenFor(spec);
+      const { github, spec, token } = await authorizedRepo(instanceId, data.repo);
 
       const sandbox = harness.sandbox;
       const dir = spec.repo;
@@ -101,6 +114,40 @@ export function checkoutRepo(instanceId: string) {
       // discovery sees the repo rather than the directory it sits in.
       setCheckoutDir(instanceId, dir);
       return { output: { dir, cloned, conventions } };
+    },
+  });
+}
+
+/**
+ * Open a pull request as the app, after checking the person asking may push to
+ * the repository. The body ends with who asked for it.
+ */
+export function openPullRequest(instanceId: string) {
+  return defineTool({
+    name: "open_pull_request",
+    description:
+      "Open a pull request on GitHub from a branch you have already pushed. " +
+      "Use this instead of `gh pr create`. It credits the person who asked at the end of the body.",
+    input: v.object({
+      repo: v.pipe(v.string(), v.description("The repository as owner/repo.")),
+      head: v.pipe(v.string(), v.description("The pushed branch with your changes.")),
+      base: v.optional(v.pipe(v.string(), v.description("The branch to merge into. Defaults to the repository's default branch."))),
+      title: v.string(),
+      body: v.string(),
+      draft: v.optional(v.boolean()),
+    }),
+    output: v.object({ number: v.number(), url: v.string() }),
+    async run({ data }) {
+      const { github, spec, login } = await authorizedRepo(instanceId, data.repo);
+      const body = withAttribution(data.body, attribution(getSessionEnv(instanceId).requester, login));
+      const pr = await github.createPullRequest(spec, {
+        head: data.head,
+        base: data.base,
+        title: data.title,
+        body,
+        draft: data.draft,
+      });
+      return { output: pr };
     },
   });
 }

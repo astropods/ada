@@ -1,20 +1,15 @@
 import { test, expect } from "@playwright/test";
 import { spawn, type ChildProcess } from "node:child_process";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  createAdaGitHubApp,
-  readGitHubAppConfig,
-  RepoNotInstalledError,
-  setGitHubApp,
-  type GitHubAppConfig,
-} from "../agent/auth/github-app.ts";
+import { readGitHubAppConfig, RepoNotInstalledError, setGitHubApp } from "../agent/auth/github-app.ts";
+import { appWith, INSTALLATION_TOKEN, installedRoutes, privateKey } from "./fake-github.ts";
 import { sandboxEnv } from "../agent/config/model.ts";
 import { githubPromptGuidance } from "../agent/github-guidance.ts";
-import { getSessionEnv } from "../agent/agents/session-env.ts";
+import { getSessionEnv, setSessionEnv } from "../agent/agents/session-env.ts";
 import { checkoutRepo } from "../agent/agents/tools.ts";
 import { AdaMessagingAdapter } from "../agent/messaging/adapter.ts";
 import type { StreamHooks, StreamOptions } from "@astropods/adapter-core";
@@ -22,73 +17,6 @@ import { SessionRegistry } from "../agent/session/registry.ts";
 import { SessionRunner } from "../agent/session/runner.ts";
 import { InMemoryResultStore } from "../agent/persistence/results.ts";
 import { InMemoryStore } from "../agent/store/store.ts";
-
-const { privateKey } = generateKeyPairSync("rsa", {
-  modulusLength: 2048,
-  publicKeyEncoding: { type: "spki", format: "pem" },
-  privateKeyEncoding: { type: "pkcs8", format: "pem" },
-});
-
-interface Call {
-  method: string;
-  path: string;
-  auth: string | null;
-}
-
-type Reply = { status?: number; body: unknown };
-
-/** A GitHub that answers by "METHOD path" and records every call. */
-function fakeGitHub(routes: Record<string, Reply | (() => Reply)>) {
-  const calls: Call[] = [];
-  const impl = (async (input: string | URL | Request, init?: RequestInit) => {
-    const url = new URL(String(input));
-    const auth = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? null;
-    const call = { method: init?.method ?? "GET", path: url.pathname, auth };
-    calls.push(call);
-    const route = routes[`${call.method} ${call.path}`];
-    if (!route) return Response.json({ message: "Not Found" }, { status: 404 });
-    const reply = typeof route === "function" ? route() : route;
-    return Response.json(reply.body, { status: reply.status ?? 200 });
-  }) as typeof fetch;
-  return { impl, calls };
-}
-
-const INSTALLATION_TOKEN = "ghs_installation";
-
-function installedRoutes(repos: () => string[]) {
-  return {
-    "GET /app": { body: { id: 1, slug: "ada-acme", permissions: { contents: "write" } } },
-    "GET /orgs/acme/installation": { body: { id: 42, account: { login: "acme" } } },
-    "GET /app/installations/42": { body: { id: 42, account: { login: "acme" }, permissions: { contents: "write" } } },
-    "POST /app/installations/42/access_tokens": {
-      status: 201,
-      body: { token: INSTALLATION_TOKEN, expires_at: new Date(Date.now() + 3_600_000).toISOString() },
-    },
-    "GET /installation/repositories": () => ({
-      body: {
-        total_count: repos().length,
-        repository_selection: "selected",
-        repositories: repos().map((full_name) => ({ full_name })),
-      },
-    }),
-    "GET /users/ada-acme%5Bbot%5D": { body: { id: 9001, login: "ada-acme[bot]" } },
-  };
-}
-
-const config: GitHubAppConfig = {
-  owner: "acme",
-  ownerType: "organization",
-  credentials: { clientId: "Iv23.test", privateKey },
-  storeFile: "/unused",
-  publicUrl: "https://ada.example",
-  appName: "ada-acme",
-};
-
-function appWith(routes: Record<string, Reply | (() => Reply)>) {
-  const github = fakeGitHub(routes);
-  const app = createAdaGitHubApp(config, { authorize: () => true, fetch: github.impl });
-  return { app, calls: github.calls };
-}
 
 test("repository operations use the app's installation token and its bot as the git author", async () => {
   const { app, calls } = appWith(installedRoutes(() => ["acme/widgets"]));
@@ -170,6 +98,7 @@ test("the runner refuses a bound repository the app doesn't cover, with the inst
     const turn = runner.continueSession("sess_gh_uncovered", {
       prompt: "fix it",
       userKey: "u",
+      requester: { kind: "room" },
       repo: { owner: "acme", repo: "secret" },
     });
     await expect(turn).rejects.toThrow(/isn't installed on acme\/secret/);
@@ -184,7 +113,7 @@ test("the runner hands the app's installation token to the turn's sandbox", asyn
   setGitHubApp(app);
   try {
     const runner = new SessionRunner(new SessionRegistry(), new InMemoryStore(), new InMemoryResultStore());
-    await runner.continueSession("sess_gh_token", { prompt: "hello", userKey: "u" }).catch(() => undefined);
+    await runner.continueSession("sess_gh_token", { prompt: "hello", userKey: "u", requester: { kind: "room" } }).catch(() => undefined);
     const env = getSessionEnv("sess_gh_token");
     expect(env.sandboxEnv.GH_TOKEN, "published before dispatch, whatever the model does next").toBe(
       INSTALLATION_TOKEN,
@@ -211,6 +140,7 @@ function recordingSandbox() {
 }
 
 async function runCheckout(repo: string, sandbox: ReturnType<typeof recordingSandbox>["sandbox"]) {
+  setSessionEnv("sess_gh_checkout", { ...getSessionEnv("sess_gh_checkout"), requester: { kind: "room" } });
   const tool = checkoutRepo("sess_gh_checkout");
   const run = tool.run as unknown as (ctx: unknown) => Promise<unknown>;
   return run({ data: { repo }, log: { info: () => undefined }, harness: { sandbox } });
@@ -279,14 +209,15 @@ test("work on a repository the app isn't installed on replies with how to instal
   }
 });
 
-test("connect github explains that Ada works as its own app", async () => {
+test("sign in github on a brought app without a client secret says sign-in isn't available", async () => {
   const { app } = appWith(installedRoutes(() => ["acme/widgets"]));
   setGitHubApp(app);
   try {
     const { reply, turns } = await chat("connect github");
-    expect(reply).toContain("nothing to connect");
-    expect(reply).toContain("ada-acme[bot] on acme");
-    expect(reply, "no per-user link is handed out any more").not.toContain("/auth/github/login");
+    expect(reply, "the SDK's reason reaches the person, so an admin knows what to set").toMatch(
+      /sign-in isn't available.*clientSecret/,
+    );
+    expect(reply, "the old per-user OAuth link is gone").not.toContain("/auth/github/login");
     expect(turns).toHaveLength(0);
   } finally {
     setGitHubApp(null);

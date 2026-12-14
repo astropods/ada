@@ -38,6 +38,7 @@ import { getGitHubApp, githubConfigError, RepoNotInstalledError, SETUP_PATH } fr
 import { resolveBaseUrl } from "../auth/base-url.ts";
 import { getServerSecret, buildWatchUrl } from "../auth/connect.ts";
 import { readAttachments } from "./attachments.ts";
+import { SIGN_IN_DIRECTIVE, type Requester } from "../auth/repo-access.ts";
 
 const REPO_NS = "conv_repo"; // conversationId -> { owner, repo } bound to this thread
 const THREAD_CTX_NS = "conv_thread_ctx"; // conversationId -> {done} | {attempts}
@@ -78,6 +79,7 @@ const ADVERTISED_TOOLS = [
   { name: "grep", title: "Search contents", description: "Search file contents by pattern.", type: "function" },
   { name: "glob", title: "Find files", description: "Find files by path pattern.", type: "function" },
   { name: "checkout_repo", title: "Check out repo", description: "Clone a GitHub repository into the workspace.", type: "function" },
+  { name: "open_pull_request", title: "Open pull request", description: "Open a pull request as Ada's GitHub App.", type: "function" },
 ];
 
 type Directive =
@@ -95,7 +97,7 @@ function parseDirective(prompt: string): Directive | null {
   const t = prompt.replace(/^\s*(?:<@[^>]+>\s*)+/, "").trim();
   const lower = t.toLowerCase().replace(/^\//, "");
   if (lower === "whoami") return { kind: "whoami" };
-  if (lower === "connect-github" || lower === "connect github") return { kind: "connect" };
+  if (["connect-github", "connect github", SIGN_IN_DIRECTIVE, "sign in"].includes(lower)) return { kind: "connect" };
   const setup = t.match(/^\/?setup-github(?:\s+(\S+))?\s*$/i);
   if (setup) return { kind: "setup", org: setup[1] };
   // `work on <repo>` or `/work <repo>` — bind this thread to a repo.
@@ -156,6 +158,52 @@ function hasUsableTimestamp(m: ThreadMessageLike): boolean {
 }
 
 type ThreadMessageLike = { timestamp?: { seconds?: string | number; nanos?: number } };
+
+/**
+ * Whether a reply reaches only the sender: a DM, or a session with no platform
+ * context (the playground), which is one to one.
+ */
+function isPrivate(options: StreamOptions): boolean {
+  const ctx = options.platformContext;
+  return !ctx || ctx.eventKind === "EVENT_KIND_DM";
+}
+
+/**
+ * Who sent this message. A room task comes over the mesh adapter, which alone
+ * sets `mesh_task_id`; a room-bound web chat carries only `mesh_scope`.
+ */
+export function messagingRequester(options: StreamOptions): Requester {
+  const data = options.platformContext?.platformData ?? {};
+  if (data.mesh_task_id && data.mesh_kind === "task") {
+    const requester: Requester = { kind: "room" };
+    try {
+      for (const part of JSON.parse(data.mesh_data ?? "[]") as Array<{ room_task_id?: string }>) {
+        if (part?.room_task_id) requester.roomTaskId = part.room_task_id;
+      }
+      const meta = JSON.parse(data.mesh_metadata ?? "{}") as {
+        on_behalf_of?: { kind?: string; id?: string };
+        room_task_id?: string;
+      };
+      if (meta.on_behalf_of?.kind && meta.on_behalf_of.id) {
+        requester.onBehalfOf = { kind: meta.on_behalf_of.kind, id: meta.on_behalf_of.id };
+      }
+      requester.roomTaskId ??= meta.room_task_id;
+    } catch {
+      return requester;
+    }
+    return requester;
+  }
+  const ctx = options.platformContext;
+  const where = ctx?.userId
+    ? ` (chat user ${ctx.userId}${ctx.workspaceId ? ` in workspace ${ctx.workspaceId}` : ""})`
+    : "";
+  return {
+    kind: "person",
+    key: options.userId,
+    label: `Astropods user ${options.userId}${where}, chatting with Ada`,
+    private: isPrivate(options),
+  };
+}
 
 /** Why the app can't work on `spec`, or null when it can or GitHub can't say. */
 async function repoRefusal(spec: RepoSpec): Promise<string | null> {
@@ -275,6 +323,14 @@ export class AdaMessagingAdapter implements AgentAdapter {
         reply(refusal);
         return;
       }
+      const github = getGitHubApp();
+      if (github) {
+        const access = await github.checkAccess(messagingRequester(options), spec);
+        if (!access.ok) {
+          reply(access.message);
+          return;
+        }
+      }
       // Record the binding; the runner clones it on the next turn (and reports
       // a clone failure there, where it can be surfaced with the turn).
       await this.store.kvPut(REPO_NS, options.conversationId, spec);
@@ -285,10 +341,28 @@ export class AdaMessagingAdapter implements AgentAdapter {
       return;
     }
 
-    reply(
-      `There's nothing to connect: I work on GitHub as my own app, so commits and pull requests show as the app, ` +
-        `not as you. GitHub: ${await githubSummary()}.`,
-    );
+    reply(await this.signInReply(options));
+  }
+
+  /** The reply to `sign in github`: a sign-in link, sent only where the sender alone sees it. */
+  private async signInReply(options: StreamOptions): Promise<string> {
+    const github = getGitHubApp();
+    if (!github) return `GitHub: ${await githubSummary()}.`;
+    const requester = messagingRequester(options);
+    if (requester.kind === "room") return "A room task doesn't need a GitHub sign-in.";
+    const why =
+      "I work on GitHub as my own app. Signing in only lets me check you can push to a repository before I work on it.";
+    try {
+      const user = await github.sdk.users.get(requester.key);
+      if (user) return `You're signed in to GitHub as ${user.login}. ${why}`;
+      if (!requester.private) {
+        return `Send me \`${SIGN_IN_DIRECTIVE}\` in a direct message. A sign-in link posted here would be visible to everyone.`;
+      }
+      const url = await github.sdk.users.signInUrl(requester.key, { label: requester.label });
+      return `${why} Sign in here (the link works once, for 10 minutes): ${url}`;
+    } catch (err) {
+      return `GitHub sign-in isn't available on this agent: ${(err as Error).message}`;
+    }
   }
 
   /**
@@ -471,11 +545,21 @@ export class AdaMessagingAdapter implements AgentAdapter {
       return;
     }
 
+    const repo = await this.boundRepo(options.conversationId);
+    const requester = messagingRequester(options);
+    const github = getGitHubApp();
+    if (repo && github) {
+      const access = await github.checkAccess(requester, repo);
+      if (!access.ok) {
+        hooks.onChunk(access.message);
+        hooks.onFinish();
+        return;
+      }
+    }
+
     // "Ada fix this" only means something if Ada can see what "this" is.
     const { prompt: contextualPrompt, injected: threadContextInjected } =
       await this.withThreadContext(prompt, options);
-
-    const repo = await this.boundRepo(options.conversationId);
 
     // The thread read is only spent once the turn it fed has actually settled;
     // awaited before `stream` returns so the next message in the thread sees it.
@@ -547,6 +631,7 @@ export class AdaMessagingAdapter implements AgentAdapter {
           // the identity the run's trace is attributed to.
           userKey: options.userId,
           userId: options.userId,
+          requester,
           repo,
           meta: {
             kind: "slack",

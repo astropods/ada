@@ -323,6 +323,7 @@ npm test                                       # or: npm run test:ui
 | `server-sse.spec.ts` | `Last-Event-ID` beats a stale `?lastEventId` query; `DELETE /sessions/:id` semantics |
 | `session-authz.spec.ts` | Whose session an authorized user may read/drive/delete; `/agents/ada/*` is gated; 404-vs-403 |
 | `github-app.spec.ts` | Repository operations use the GitHub App's installation token and bot identity; a repo the installation doesn't cover fails with how to install the app; the setup page admits admins only |
+| `repo-access.spec.ts` | A person in chat needs push access to the repository (signed in through the app, cached five minutes); not signed in gets a private sign-in link; a room task skips the check; the check sits in `work on`, the runner, `checkout_repo` and `open_pull_request`; pull request bodies credit who asked |
 | `thread-context.spec.ts` | A Slack mention reads the thread in; an empty first read is retried (bounded), capped, and degrades when unavailable |
 | `native-router.spec.ts` | Native prompt dispatch is refused; a context-less render still selects the sandbox |
 | `background-turn.spec.ts` | `POST /sessions` returns before the turn settles; a pre-dispatch failure still reports |
@@ -884,7 +885,7 @@ closed:
 
 - File + shell verbs from `useSandbox()`: `read`, `write`, `edit`, `bash`,
   `grep`, `glob`.
-- `checkout_repo` from `useTool()`, only when the GitHub App is installed.
+- `checkout_repo` and `open_pull_request` from `useTool()`, only when the GitHub App is installed.
 
 Nothing else is reachable. There is no skill discovery, no MCP server, no
 subagent — add them explicitly with `useSkill()`, `useMcpConnection()`, and
@@ -952,12 +953,51 @@ Ada works on GitHub as its own GitHub App, through
 [`@astropods/github-appsdk`](https://github.com/astropods/github-appsdk). Every
 clone, push, pull request and comment uses an installation token, and git
 commits are authored by the app's bot, so the work shows as `<slug>[bot]`
-rather than as the person who asked. Nobody connects a personal GitHub account.
+rather than as the person who asked.
 
 The app is installed on one account, `GITHUB_APP_OWNER`. Ada works on the
 repositories that installation covers, and nothing else: `work on` or
 `checkout_repo` on any other repository fails with a message naming who can
 install the app on it and where.
+
+### Who may ask
+
+The app can reach every repository it is installed on, so Ada checks the person
+asking before she works in one (`agent/auth/repo-access.ts`):
+
+- **A person in chat** (the web app, Slack, web chat) signs in to GitHub
+  through the app once. Ada reads the repository with their user token and
+  requires `permissions.push`. The answer is cached per person and repository
+  for five minutes (`ACCESS_TTL_MS`). The check runs on `work on`, before the
+  runner clones a bound repository, in `checkout_repo`, and in
+  `open_pull_request`.
+- **Not signed in:** Ada replies with a sign-in link from the SDK. She sends it
+  only where the person alone sees it (a DM, or the web app); in a channel she
+  asks them to send `sign in github` in a DM.
+- **A room task** over the mesh (`mesh_task_id` in platform data) skips the
+  check: room authorization already decided who may assign Ada work.
+
+A person is keyed by the messaging `userId`, or in the web app by the platform
+user ID, which is the same value, so one sign-in serves both. An anonymous
+browser (local runs, no ALB) is keyed by its `bridge_uid` cookie.
+
+Pull requests go through `open_pull_request`, which ends the body with who
+asked: the person's GitHub login, linked, or the room task and `on_behalf_of`.
+
+Sign-in needs the app's client secret and its callback URL,
+`<public URL>/github-app/user/callback`:
+
+- A brought app: set `GITHUB_APP_CLIENT_SECRET`, and add the callback URL on
+  the app's settings page. Without the secret, nobody in chat can work on a
+  repository; the startup log line `[ada] github:` says so.
+- An app created from the setup page: GitHub returns the client secret with
+  the app, and the SDK stores it, so there is nothing to set. An app created
+  before sign-in was turned on has no callback URL: add it on the app's
+  settings page.
+
+`gh` and `git push` in the sandbox still carry the installation token, which
+covers every installed repository. The checks above gate Ada's own steps, not
+what a shell command can reach.
 
 ### Set it up
 
@@ -967,9 +1007,11 @@ install the app on it and where.
    - *Bring your own* (recommended: a redeploy or a lost disk never creates a
      second app). Create a GitHub App on the owner with **Contents**, **Pull
      requests** and **Issues** set to read and write, and **Actions** and
-     **Checks** set to read. It needs no webhook and no callback URL. Generate a
-     private key on its settings page, then set `GITHUB_APP_CLIENT_ID` and
-     `GITHUB_APP_PRIVATE_KEY` (a secret; literal `\n` escapes are accepted).
+     **Checks** set to read. It needs no webhook. Add the callback URL
+     `<public URL>/github-app/user/callback`. Generate a private key and a
+     client secret on its settings page, then set `GITHUB_APP_CLIENT_ID`,
+     `GITHUB_APP_PRIVATE_KEY` and `GITHUB_APP_CLIENT_SECRET` (secrets; literal
+     `\n` escapes are accepted in the key).
    - *Create it from the setup page.* Leave both empty and set
      `GITHUB_APP_STORE_KEY` (`openssl rand -base64 32`, a secret). After deploy,
      an admin opens `/github-app` and clicks **Create the GitHub App**. GitHub
@@ -997,7 +1039,8 @@ caller with no identity is admin, as for every other admin route.
 ### Moving from per-user OAuth
 
 Earlier versions acted as each user through a user-to-server token from
-`connect github`. That flow is gone: `connect github` now explains the app, and
+`connect github`. That flow is gone: `connect github` is now an alias for
+`sign in github`, which only proves push access, and
 the `/auth/github/*` and `/api/setup/github/*` routes no longer exist. To keep
 the app an earlier version created, generate a private key on its settings page
 and bring it as above; add the Issues, Actions and Checks permissions there, and
