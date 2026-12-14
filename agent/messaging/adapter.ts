@@ -320,7 +320,8 @@ export class AdaMessagingAdapter implements AgentAdapter {
         return `Send me \`${SIGN_IN_DIRECTIVE}\` in a direct message. A sign-in link posted here would be visible to everyone.`;
       }
       const url = await github.sdk.users.signInUrl(requester.key, { label: requester.label });
-      return `${why} Sign in here (the link works once, for 10 minutes): ${url}`;
+      const hint = await github.chatSignInHint();
+      return `${why} Sign in here (the link works once, for 10 minutes): ${url}${hint ? `\n\n${hint}` : ""}`;
     } catch (err) {
       return `GitHub sign-in isn't available on this agent: ${(err as Error).message}`;
     }

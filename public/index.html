@@ -305,6 +305,9 @@ async function showSettings(){
     // otherwise "admin: no" is misleading (there's no admin concept in play).
     if (w.adminConfigured) row(dl, "admin", w.admin ? "yes" : "no", w.admin ? "ok" : null);
     row(dl, "github", w.github, w.githubConnected ? "ok" : "warn");
+    const signIn = { ready: ["ready", "ok"], needs_callback: ["one step left", "warn"], needs_secret: ["needs the app's client secret", "warn"] }[w.chatSignIn];
+    if (signIn) row(dl, "chat sign-in", signIn[0], signIn[1]);
+    if (w.canSetup && signIn && w.chatSignIn !== "ready") actionLink(actions, "Finish chat sign-in", w.chatSignInUrl);
     if (w.githubConnected){
       try { await renderRepos(dl, actions); } catch { /* omit list on failure */ }
     }

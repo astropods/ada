@@ -326,6 +326,7 @@ npm test                                       # or: npm run test:ui
 | `repo-access.spec.ts` | A person in chat needs push access to the repository (signed in through the app, cached five minutes); not signed in gets a private sign-in link; a room task skips the check; the check sits in `work on`, the runner, `checkout_repo` and `open_pull_request`; pull request bodies credit who asked |
 | `thread-context.spec.ts` | A Slack mention reads the thread in; an empty first read is retried (bounded), capped, and degrades when unavailable |
 | `native-router.spec.ts` | Native prompt dispatch is refused; a context-less render still selects the sandbox |
+| `chat-sign-in.spec.ts` | Chat sign-in is ready only once Ada created the app at this URL or a sign-in succeeded through it; until then links carry a pointer to `/github-app/chat-sign-in`, which gives the exact fix |
 | `work-on-web.spec.ts` | `work on` in the web app binds the repository with no model turn, and keeps one repository per conversation |
 | `background-turn.spec.ts` | `POST /sessions` returns before the turn settles; a pre-dispatch failure still reports |
 | `chat-brevity.spec.ts` | Slack gets the brevity instruction, the browser does not, and it survives follow-ups |
@@ -1001,6 +1002,16 @@ Sign-in needs the app's client secret and its callback URL,
   the app, and the SDK stores it, so there is nothing to set. An app created
   before sign-in was turned on has no callback URL: add it on the app's
   settings page.
+
+`<public URL>/github-app/chat-sign-in` (admins) shows whether sign-in works and
+the exact step that fixes it, with a link to the app's settings page. GitHub has
+no API to read an app's callback URLs, so Ada counts sign-in as working when
+she created the app at the current public URL, or when a sign-in through that
+URL has succeeded (`ChatSignInState` in `agent/auth/github-app.ts`). Until
+then, every sign-in link carries a line pointing the person to that page, and
+the web app's Settings panel shows "chat sign-in: one step left" with a
+"Finish chat sign-in" link for admins. A changed public URL counts as
+unconfirmed again, since GitHub still points at the old address.
 
 `gh` and `git push` in the sandbox still carry the installation token, which
 covers every installed repository. The checks above gate Ada's own steps, not

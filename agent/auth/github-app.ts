@@ -18,6 +18,7 @@ import {
   type GitHubApp,
   type OwnerType,
   type Permission,
+  type SecretStore,
 } from "@astropods/github-appsdk";
 import type { RepoSpec } from "../session/repo.ts";
 import { resolveBaseUrl } from "./base-url.ts";
@@ -117,6 +118,34 @@ export interface AppStatusSummary extends AppSummary {
   error?: string;
 }
 
+export const CHAT_SIGN_IN_PATH = `${SETUP_PATH}/chat-sign-in`;
+const SIGN_IN_RECORD = "ada-chat-sign-in";
+
+/**
+ * Whether people in chat can sign in to GitHub through the app. GitHub has no
+ * API to read an app's callback URLs, so `ready` means the callback was
+ * registered when Ada created the app at this public URL, or a sign-in at this
+ * URL has succeeded.
+ */
+export type ChatSignInState = "ready" | "needs_callback" | "needs_secret" | "unavailable";
+
+export interface ChatSignInStatus {
+  state: ChatSignInState;
+  /** The URL GitHub must list as the app's callback for sign-in to work. */
+  callbackUrl: string;
+  /** The app's settings page on GitHub, once its slug is known. */
+  settingsUrl?: string;
+  /** Ada's page with this status and the fix. */
+  pageUrl: string;
+}
+
+interface SignInRecord {
+  /** The callback URL the app was created with from the setup page. */
+  registered?: string;
+  /** The callback URL a sign-in last succeeded through. */
+  verified?: string;
+}
+
 export interface InstallationRepos {
   selection: string | null;
   repos: string[];
@@ -135,6 +164,9 @@ export interface AdaGitHubApp {
   repositories(): Promise<InstallationRepos>;
   /** Whether `requester` may have Ada work in `spec`: push access for a person, always for a room task. */
   checkAccess(requester: Requester | undefined, spec: RepoSpec): Promise<AccessVerdict>;
+  chatSignIn(): Promise<ChatSignInStatus>;
+  /** A line for a sign-in link while sign-in isn't confirmed to work, else null. */
+  chatSignInHint(): Promise<string | null>;
   /** Opens a pull request as the app. */
   createPullRequest(spec: RepoSpec, pr: PullRequestInput): Promise<{ number: number; url: string }>;
 }
@@ -151,11 +183,16 @@ export interface GitHubAppDeps {
   authorize: (req: Request) => boolean | Promise<boolean>;
   fetch?: typeof fetch;
   now?: () => number;
+  secrets?: SecretStore;
 }
 
 export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps): AdaGitHubApp {
   const fetchImpl = deps.fetch ?? fetch;
   const now = deps.now ?? Date.now;
+  const secrets =
+    deps.secrets ??
+    (config.storeKey ? encryptedFileStore({ file: config.storeFile, key: config.storeKey }) : memorySecretStore());
+  const callbackUrl = `${config.publicUrl}${SETUP_PATH}/user/callback`;
   const sdk = createGitHubApp({
     owner: config.owner,
     ownerType: config.ownerType,
@@ -165,17 +202,16 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
       description: "Ada, a coding agent that opens pull requests.",
       permissions: APP_PERMISSIONS,
     },
-    store: config.storeKey
-      ? encryptedFileStore({ file: config.storeFile, key: config.storeKey })
-      : memorySecretStore(),
+    store: secrets,
     publicUrl: config.publicUrl,
     authorize: deps.authorize,
     basePath: SETUP_PATH,
     userSignIn: true,
+    onUserSignIn: () => writeSignInRecord({ verified: callbackUrl }),
     fetch: fetchImpl,
     now,
   });
-  const access = createRepoAccess({ users: sdk.users, fetch: fetchImpl, now });
+  const access = createRepoAccess({ users: sdk.users, fetch: fetchImpl, now, signInHint: chatSignInHint });
 
   const setupUrl = `${config.publicUrl}${SETUP_PATH}`;
   const sameOwner = (login: string) => login.toLowerCase() === config.owner.toLowerCase();
@@ -204,6 +240,49 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
       manageUrl,
       error: s.error,
     };
+  }
+
+  async function readSignInRecord(): Promise<SignInRecord> {
+    try {
+      return JSON.parse((await secrets.get(SIGN_IN_RECORD)) ?? "{}") as SignInRecord;
+    } catch {
+      return {};
+    }
+  }
+
+  async function writeSignInRecord(patch: SignInRecord): Promise<void> {
+    await secrets.set(SIGN_IN_RECORD, JSON.stringify({ ...(await readSignInRecord()), ...patch }));
+  }
+
+  /** The SDK's setup routes; finishing creation records the sign-in callback the manifest registered. */
+  async function handle(req: Request): Promise<Response | null> {
+    const res = await sdk.handle(req);
+    if (res && res.status < 400 && new URL(req.url).pathname === `${SETUP_PATH}/callback`) {
+      const s = await sdk.status().catch(() => null);
+      if (s?.source === "created") await writeSignInRecord({ registered: callbackUrl });
+    }
+    return res;
+  }
+
+  async function chatSignIn(): Promise<ChatSignInStatus> {
+    const s = await status();
+    const settingsUrl = s.slug
+      ? config.ownerType === "organization"
+        ? `${WEB_URL}/organizations/${config.owner}/settings/apps/${s.slug}`
+        : `${WEB_URL}/settings/apps/${s.slug}`
+      : undefined;
+    const base = { callbackUrl, settingsUrl, pageUrl: `${config.publicUrl}${CHAT_SIGN_IN_PATH}` };
+    if (s.source === "none") return { state: "unavailable", ...base };
+    if (s.source === "provided" && !config.credentials?.clientSecret) return { state: "needs_secret", ...base };
+    const record = await readSignInRecord();
+    const works = record.verified === callbackUrl || (s.source === "created" && record.registered === callbackUrl);
+    return { state: works ? "ready" : "needs_callback", ...base };
+  }
+
+  async function chatSignInHint(): Promise<string | null> {
+    const s = await chatSignIn().catch(() => null);
+    if (!s || s.state === "ready") return null;
+    return `If GitHub shows an error instead of signing you in, an admin finishes chat sign-in at ${s.pageUrl}.`;
   }
 
   async function ghGet<T>(path: string, token: string): Promise<T> {
@@ -335,12 +414,14 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
   return {
     owner: config.owner,
     sdk,
-    handle: (req) => sdk.handle(req),
+    handle,
     status,
     forTurn,
     tokenFor,
     repositories,
     checkAccess: (requester, spec) => access.check(requester, spec),
+    chatSignIn,
+    chatSignInHint,
     createPullRequest,
   };
 }
@@ -367,8 +448,8 @@ export function configureGitHubApp(deps: GitHubAppDeps, env: NodeJS.ProcessEnv =
   const source = config.credentials ? "brought credentials" : `setup page at ${config.publicUrl}${SETUP_PATH}`;
   const signIn =
     config.credentials && !config.credentials.clientSecret
-      ? "chat users can't sign in until GITHUB_APP_CLIENT_SECRET is set, so they can't work on repositories"
-      : `chat users sign in through ${config.publicUrl}${SETUP_PATH}/user/callback`;
+      ? `chat users can't sign in until GITHUB_APP_CLIENT_SECRET is set, so they can't work on repositories (${config.publicUrl}${CHAT_SIGN_IN_PATH})`
+      : `chat users sign in through ${config.publicUrl}${SETUP_PATH}/user/callback; status at ${config.publicUrl}${CHAT_SIGN_IN_PATH}`;
   return `GitHub App on ${config.owner} (${source}); ${signIn}`;
 }
 

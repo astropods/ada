@@ -59,6 +59,7 @@ import { persistenceMode } from "./db.ts";
 import { describePg } from "./store/pg-config.ts";
 import { describeSandbox } from "./session/sandbox-mode.ts";
 import {
+  CHAT_SIGN_IN_PATH,
   configureGitHubApp,
   getGitHubApp,
   githubConfigError,
@@ -72,7 +73,7 @@ import { resolveBaseUrl } from "./auth/base-url.ts";
 import { buildWatchUrl, getServerSecret, verifyLinkClaims, WATCH_TTL_MS } from "./auth/connect.ts";
 import { Authorizer, oidcIdentity, oidcEmail, tokenKind, type AuthzResult } from "./auth/authz.ts";
 import { SSE_HEADERS, frameLogged, sseHeartbeat, parseLastEventId } from "./transport/sse.ts";
-import { render401, renderPage } from "./transport/pages.ts";
+import { chatSignInPage, render401, renderPage } from "./transport/pages.ts";
 
 const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "public");
 
@@ -841,6 +842,8 @@ app.get("/api/whoami", async (c) => {
     githubConnected: Boolean(status?.ready),
     github: githubLine(status), // human-readable summary
     setupUrl: SETUP_PATH,
+    chatSignIn: allowed && status ? (await getGitHubApp()?.chatSignIn().catch(() => null))?.state ?? null : null,
+    chatSignInUrl: CHAT_SIGN_IN_PATH,
   });
 });
 
@@ -900,6 +903,16 @@ async function githubAppSetup(c: Ctx): Promise<Response> {
     503,
   );
 }
+/** The admin page that says whether chat sign-in works, and the exact step that fixes it. */
+app.get(CHAT_SIGN_IN_PATH, async (c) => {
+  if (!(await mayAdministerRequest(c.req.raw))) {
+    return c.html(renderPage("Not authorized", "Checking chat sign-in requires an admin (ADMIN_EMAILS)."), 403);
+  }
+  const github = getGitHubApp();
+  if (!github) return c.redirect(SETUP_PATH);
+  return c.html(chatSignInPage(await github.chatSignIn()));
+});
+
 app.all(SETUP_PATH, githubAppSetup);
 app.all(`${SETUP_PATH}/*`, githubAppSetup);
 

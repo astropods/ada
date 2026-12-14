@@ -45,6 +45,8 @@ export interface RepoAccessDeps {
   users: GitHubAppUsers;
   fetch?: typeof fetch;
   now?: () => number;
+  /** A line added to a sign-in link, e.g. who fixes sign-in if GitHub refuses it. */
+  signInHint?: () => Promise<string | null>;
 }
 
 export function createRepoAccess(deps: RepoAccessDeps): RepoAccess {
@@ -62,9 +64,10 @@ export function createRepoAccess(deps: RepoAccessDeps): RepoAccess {
       };
     }
     const url = await deps.users.signInUrl(person.key, { label: person.label });
+    const hint = (await deps.signInHint?.()) ?? null;
     return {
       ok: false,
-      message: `Sign in to GitHub so I can check you can push to ${name}, then ask again: ${url}`,
+      message: `Sign in to GitHub so I can check you can push to ${name}, then ask again: ${url}${hint ? `\n\n${hint}` : ""}`,
     };
   }
 
