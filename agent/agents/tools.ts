@@ -18,7 +18,7 @@ import * as v from "valibot";
 import { cloneCommand, parseRepoSpec, pushCommand } from "../session/repo.ts";
 import { getCheckoutDir, getSessionEnv, setCheckoutDir, setSessionEnv } from "./session-env.ts";
 import { getGitHubApp, SETUP_PATH, type AdaGitHubApp } from "../auth/github-app.ts";
-import { attribution, withAttribution, type AccessVerdict } from "../auth/repo-access.ts";
+import { attribution, withAttribution, type AccessVerdict, type Requester } from "../auth/repo-access.ts";
 import { signInMessage } from "../auth/sign-in.ts";
 import type { RepoSpec } from "../session/repo.ts";
 import { resolveBaseUrl } from "../auth/base-url.ts";
@@ -29,8 +29,8 @@ async function authorizedRepo(
   instanceId: string,
   repo: string,
 ): Promise<{ github: AdaGitHubApp; spec: RepoSpec; token: string; login?: string }> {
-  const spec = parseRepoSpec(repo);
-  if (!spec) {
+  const asked = parseRepoSpec(repo);
+  if (!asked) {
     throw new Error(`"${repo}" is not a valid repository. Use the form owner/repo.`);
   }
   const github = getGitHubApp();
@@ -42,7 +42,9 @@ async function authorizedRepo(
   }
   const env = getSessionEnv(instanceId);
   const bound = env.repo;
-  if (bound && `${bound.owner}/${bound.repo}`.toLowerCase() !== `${spec.owner}/${spec.repo}`.toLowerCase()) {
+  const same = (a: RepoSpec, b: RepoSpec) => `${a.owner}/${a.repo}`.toLowerCase() === `${b.owner}/${b.repo}`.toLowerCase();
+  const spec = bound && same(bound, asked) ? bound : asked;
+  if (bound && !same(bound, spec)) {
     throw new Error(
       env.requester?.kind === "room"
         ? `This room task is bound to ${bound.owner}/${bound.repo}, so I won't work on ${spec.owner}/${spec.repo} in it.`
@@ -153,6 +155,24 @@ export function githubSignIn(instanceId: string) {
   });
 }
 
+export const ROOM_BRANCH_PREFIX = "ada/";
+
+/**
+ * Why a branch may not be pushed, or null. Changes to the default branch go
+ * through a pull request; a room task, which no person was checked for, keeps
+ * to Ada's own branches so it can't advance anyone else's.
+ */
+async function branchRefusal(github: AdaGitHubApp, spec: RepoSpec, branch: string, requester: Requester | undefined): Promise<string | null> {
+  const main = await github.defaultBranch(spec);
+  if (branch.toLowerCase() === main.toLowerCase()) {
+    return `I don't push to ${main}, the default branch of ${spec.owner}/${spec.repo}. Push a new branch and open a pull request instead.`;
+  }
+  if (requester?.kind === "room" && !branch.startsWith(ROOM_BRANCH_PREFIX)) {
+    return `A room task pushes only its own branches. Name the branch ${ROOM_BRANCH_PREFIX}<topic>, such as ${ROOM_BRANCH_PREFIX}${branch.replace(/^.*\//, "")}.`;
+  }
+  return null;
+}
+
 const BRANCH = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[A-Za-z0-9._\/-]{1,200}(?<![./])$/;
 
 /**
@@ -163,8 +183,9 @@ export function pushBranch(instanceId: string) {
   return defineTool({
     name: "push_branch",
     description:
-      "Push a local branch of a checked-out repository to GitHub. Use this instead of `git push`. " +
-      "It checks that the person asking can push to the repository.",
+      "Push a local branch of a checked-out repository to GitHub, for a pull request. Use this instead of `git push`. " +
+      "It checks that the person asking can push, never pushes the repository's default branch, and for a room task " +
+      `pushes only branches named ${ROOM_BRANCH_PREFIX}<topic>.`,
     input: v.object({
       repo: v.pipe(v.string(), v.description("The repository as owner/repo.")),
       branch: v.pipe(v.string(), v.description("The local branch to push.")),
@@ -175,7 +196,9 @@ export function pushBranch(instanceId: string) {
       if (!BRANCH.test(data.branch)) throw new Error(`"${data.branch}" is not a branch name I can push.`);
       // Read before authorizedRepo claims the repository: only a binding the turn started with was cloned at `.`.
       const startedOn = getSessionEnv(instanceId).repo;
-      const { spec, token } = await authorizedRepo(instanceId, data.repo);
+      const { github, spec, token } = await authorizedRepo(instanceId, data.repo);
+      const refusal = await branchRefusal(github, spec, data.branch, getSessionEnv(instanceId).requester);
+      if (refusal) throw new Error(refusal);
       const sandbox = harness.sandbox;
       const here =
         getCheckoutDir(instanceId)?.toLowerCase() === spec.repo.toLowerCase() ||

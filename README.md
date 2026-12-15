@@ -1031,6 +1031,11 @@ Public repositories stay readable with plain `git` and `gh`.
 - The git that carries the token ignores the checkout's hooks and the
   sandbox's own git config, and takes credentials only from `gh` (`safeGit` in
   `agent/session/repo.ts`).
+- `push_branch` never pushes the repository's default branch (looked up on
+  GitHub), so every change to it goes through a pull request. A room task,
+  which no person was checked for, pushes only branches named `ada/<topic>`,
+  so it can't advance a release branch or anyone else's. A push is never
+  forced: the refspec has no `+`, so git refuses anything but a fast-forward.
 - `push_branch` refuses a checkout whose repository config (`.git/config`,
   `config.worktree`, or a file either includes) sets `url.*`, `include.*`,
   `credential.*`, `http.*` or a hook path, or turns on

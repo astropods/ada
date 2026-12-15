@@ -173,6 +173,7 @@ export interface AdaGitHubApp {
   chatSignInHint(): Promise<string | null>;
   /** Opens a pull request as the app. */
   createPullRequest(spec: RepoSpec, pr: PullRequestInput): Promise<{ number: number; url: string }>;
+  defaultBranch(spec: RepoSpec): Promise<string>;
 }
 
 export interface PullRequestInput {
@@ -417,10 +418,16 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
     return coveredRepos(await installationToken(), true);
   }
 
+  const repoPath = (spec: RepoSpec) => `/repos/${encodeURIComponent(spec.owner)}/${encodeURIComponent(spec.repo)}`;
+
+  async function defaultBranch(spec: RepoSpec): Promise<string> {
+    return (await ghGet<{ default_branch: string }>(repoPath(spec), await tokenFor(spec))).default_branch;
+  }
+
   async function createPullRequest(spec: RepoSpec, pr: PullRequestInput): Promise<{ number: number; url: string }> {
     const token = await tokenFor(spec);
-    const path = `/repos/${encodeURIComponent(spec.owner)}/${encodeURIComponent(spec.repo)}`;
-    const base = pr.base || (await ghGet<{ default_branch: string }>(path, token)).default_branch;
+    const path = repoPath(spec);
+    const base = pr.base || (await defaultBranch(spec));
     const created = await ghCall<{ number: number; html_url: string }>("POST", `${path}/pulls`, token, {
       head: pr.head,
       base,
@@ -444,6 +451,7 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
     chatSignIn,
     chatSignInHint,
     createPullRequest,
+    defaultBranch,
   };
 }
 

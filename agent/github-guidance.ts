@@ -41,6 +41,8 @@ export function githubPromptGuidance(opts: {
     ` Ada's GitHub App is installed, and commits, pushes, pull requests and comments show as ${bot}. ` +
     "Your shell is NOT authenticated to GitHub: clone with `checkout_repo`, commit locally with `git`, push ONLY with the " +
     "`push_branch` tool, and open pull requests ONLY with the `open_pull_request` tool, never `git push` or `gh pr create`. " +
+    "Work on a new branch, never the default branch: `push_branch` refuses the default branch, and in a room task it " +
+    "pushes only branches named `ada/<topic>`. " +
     "Each checks that the person asking can push to the repository, and `open_pull_request` credits them in the body. " +
     "Public repositories stay readable with plain `git` and `gh`. " +
     "If `checkout_repo`, `push_branch` or `open_pull_request` asks the person to sign in or says they can't push, " +

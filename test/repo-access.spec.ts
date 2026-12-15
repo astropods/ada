@@ -48,7 +48,7 @@ function fakeUsers(signedIn: Record<string, { login: string; token: string }>) {
 }
 
 function repoRoute(push: boolean): Record<string, Reply> {
-  return { "GET /repos/acme/widgets": { body: { full_name: "acme/widgets", permissions: { push, pull: true } } } };
+  return { "GET /repos/acme/widgets": { body: { full_name: "acme/widgets", default_branch: "main", permissions: { push, pull: true } } } };
 }
 
 function accessWith(push: boolean, signedIn = { "U-alice": { login: "alice", token: "ghu_alice" } }) {
@@ -632,13 +632,13 @@ test("a room task bound to one repository can't push to another", async () => {
     setSessionEnv("sess_room_bound", { ...getSessionEnv("sess_room_bound"), requester: ROOM, repo: widgets });
     const run = pushBranch("sess_room_bound").run as unknown as (ctx: unknown) => Promise<unknown>;
     const other = checkoutSandbox();
-    await expect(run({ data: { repo: "acme/gadgets", branch: "fix/x" }, harness: { sandbox: other.sandbox } })).rejects.toThrow(
+    await expect(run({ data: { repo: "acme/gadgets", branch: "ada/x" }, harness: { sandbox: other.sandbox } })).rejects.toThrow(
       "bound to acme/widgets",
     );
     expect(other.execs, "nothing is pushed to the other repository").toHaveLength(0);
 
     const same = checkoutSandbox();
-    await run({ data: { repo: "ACME/widgets", branch: "fix/x" }, harness: { sandbox: same.sandbox } });
+    await run({ data: { repo: "ACME/widgets", branch: "ada/x" }, harness: { sandbox: same.sandbox } });
     expect(same.execs, "the bound repository, in any casing, still works").toHaveLength(1);
     expect(checked.every((c) => c.requester?.kind === "room")).toBe(true);
   } finally {
@@ -843,4 +843,49 @@ test("a refused first call doesn't hold the conversation, so the next repository
   } finally {
     setGitHubApp(null);
   }
+});
+
+/* Every change to the default branch goes through a pull request; a room task keeps to Ada's own branches. */
+
+async function pushAs(sessionId: string, requester: Requester, branch: string) {
+  const { app } = appWithPeople(true, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  try {
+    setSessionEnv(sessionId, { ...getSessionEnv(sessionId), requester, repo: undefined, bindRepo: async () => {} });
+    const sandbox = checkoutSandbox();
+    const run = pushBranch(sessionId).run as unknown as (ctx: unknown) => Promise<unknown>;
+    const result = await run({ data: { repo: "acme/widgets", branch }, harness: { sandbox: sandbox.sandbox } }).then(
+      () => "pushed",
+      (e: Error) => e.message,
+    );
+    return { result, execs: sandbox.execs };
+  } finally {
+    setGitHubApp(null);
+  }
+}
+
+test("push_branch never pushes the default branch, for a person or a room task", async () => {
+  for (const [name, requester] of [["person", ALICE], ["room", ROOM]] as const) {
+    const { result, execs } = await pushAs(`sess_main_${name}`, requester, name === "room" ? "main" : "MAIN");
+    expect(result, `${name}: changes to main go through a pull request`).toContain("default branch of acme/widgets");
+    expect(execs).toHaveLength(0);
+  }
+});
+
+test("a room task pushes only branches in Ada's own namespace", async () => {
+  const refused = await pushAs("sess_room_ns_refused", ROOM, "release/1.2");
+  expect(refused.result, "it can't advance a release branch or someone else's").toContain("Name the branch ada/<topic>");
+  expect(refused.execs).toHaveLength(0);
+  const allowed = await pushAs("sess_room_ns_allowed", ROOM, "ada/fix-flaky-test");
+  expect(allowed.result).toBe("pushed");
+});
+
+test("a person in chat may push to any branch but the default one", async () => {
+  expect((await pushAs("sess_person_branch", ALICE, "fix/their-own-pr")).result, "they passed the push check").toBe("pushed");
+});
+
+test("the guidance tells the model to work on a new branch, and a room task on ada/ branches", () => {
+  const guidance = githubPromptGuidance({ configured: true, connected: true });
+  expect(guidance).toContain("never the default branch");
+  expect(guidance).toContain("`ada/<topic>`");
 });
