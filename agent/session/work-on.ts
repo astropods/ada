@@ -32,6 +32,10 @@ export async function boundRepo(store: Store, conversationId: string): Promise<R
   return ((await store.kvGet(REPO_NS, conversationId)) as RepoSpec | null) ?? undefined;
 }
 
+export async function recordBinding(store: Store, conversationId: string, spec: RepoSpec): Promise<void> {
+  await store.kvPut(REPO_NS, conversationId, spec);
+}
+
 export async function unbindRepo(store: Store, conversationId: string): Promise<void> {
   await store.kvDelete(REPO_NS, conversationId);
 }
@@ -75,7 +79,7 @@ export async function bindRepo(opts: {
   }
   const refusal = await repoRefusal(spec);
   if (refusal) return { ok: false, message: refusal };
-  await store.kvPut(REPO_NS, conversationId, spec);
+  await recordBinding(store, conversationId, spec);
   return {
     ok: true,
     spec,

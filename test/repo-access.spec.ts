@@ -2,8 +2,8 @@ import { test, expect } from "@playwright/test";
 import { SignInRequiredError, type GitHubAppUsers } from "@astropods/github-appsdk";
 import type { StreamHooks, StreamOptions } from "@astropods/adapter-core";
 import { setGitHubApp, type AdaGitHubApp } from "../agent/auth/github-app.ts";
-import { ACCESS_TTL_MS, createRepoAccess, type Requester } from "../agent/auth/repo-access.ts";
-import { getSessionEnv, setSessionEnv } from "../agent/agents/session-env.ts";
+import { ACCESS_TTL_MS, DENIED_TTL_MS, createRepoAccess, type Requester } from "../agent/auth/repo-access.ts";
+import { getSessionEnv, setCheckoutDir, setSessionEnv } from "../agent/agents/session-env.ts";
 import { checkoutRepo, openPullRequest, pushBranch } from "../agent/agents/tools.ts";
 import { githubPromptGuidance } from "../agent/github-guidance.ts";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -644,4 +644,137 @@ test("a room task bound to one repository can't push to another", async () => {
   } finally {
     setGitHubApp(null);
   }
+});
+
+test("a rate-limited check says to try again and isn't remembered as a refusal", async () => {
+  const replies = [
+    { status: 403, body: { message: "API rate limit exceeded" }, headers: { "x-ratelimit-remaining": "0" } },
+    { body: { full_name: "acme/widgets", permissions: { push: true } } },
+  ];
+  const github = fakeGitHub({ "GET /repos/acme/widgets": () => replies.shift()! });
+  const { users } = fakeUsers({ "U-alice": { login: "alice", token: "ghu_alice" } });
+  const access = createRepoAccess({ users, fetch: github.impl });
+
+  const first = await access.check(ALICE, widgets);
+  expect(first.ok).toBe(false);
+  if (!first.ok) expect(first.message, "not mistaken for missing access").toContain("rate-limiting");
+  expect((await access.check(ALICE, widgets)).ok, "checked again once the limit clears").toBe(true);
+});
+
+test("a refusal is remembered only briefly, so access granted on GitHub takes effect soon", async () => {
+  const { access, calls, advance } = accessWith(false);
+  await access.check(ALICE, widgets);
+  await access.check(ALICE, widgets);
+  expect(calls, "a refusal is cached for a moment").toHaveLength(1);
+  advance(DENIED_TTL_MS + 1);
+  await access.check(ALICE, widgets);
+  expect(calls).toHaveLength(2);
+  expect(DENIED_TTL_MS, "far shorter than an allowed answer's").toBeLessThan(ACCESS_TTL_MS);
+});
+
+test("push_branch pushes the current checkout only when the session knows it's that repository", async () => {
+  const { app } = appWithPeople(true, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  const rooted = () => {
+    const execs: string[] = [];
+    return {
+      execs,
+      sandbox: {
+        exists: async (path: string) => path === ".git",
+        exec: async (command: string) => {
+          execs.push(command);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+    };
+  };
+  try {
+    withRequester("sess_push_here", ALICE);
+    setCheckoutDir("sess_push_here", "gadgets");
+    const run = pushBranch("sess_push_here").run as unknown as (ctx: unknown) => Promise<unknown>;
+
+    const other = rooted();
+    await expect(run({ data: { repo: "acme/widgets", branch: "fix/x" }, harness: { sandbox: other.sandbox } }), "the checkout at . is acme/gadgets").rejects.toThrow(
+      "no checkout of acme/widgets",
+    );
+    expect(other.execs, "no history from one repository is pushed into another").toHaveLength(0);
+
+    setCheckoutDir("sess_push_here", "widgets");
+    const same = rooted();
+    await run({ data: { repo: "acme/widgets", branch: "fix/x" }, harness: { sandbox: same.sandbox } });
+    expect(same.execs[0], "the session's own checkout is pushed from .").toContain("-C . push");
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+/* A room task works in one repository: the one its room names, or else the first it uses. */
+
+const meshTaskFor = (repository?: string) => ({
+  ...meshTask,
+  platformData: {
+    ...meshTask.platformData,
+    mesh_metadata: JSON.stringify({ on_behalf_of: { kind: "observer", id: "obs-1" }, ...(repository ? { repository } : {}) }),
+  },
+});
+
+test("a room task reads the repository its room names from the task's metadata", () => {
+  const requester = messagingRequester({ conversationId: "t", userId: "room:x", platformContext: meshTaskFor("acme/widgets") } as never);
+  expect(requester).toMatchObject({ kind: "room", repository: widgets });
+});
+
+test("a room task whose room names a repository is bound to it before the turn runs", async () => {
+  const { app } = appWithPeople(true, {});
+  setGitHubApp(app);
+  try {
+    const { turns, store } = await chat("Fix the flaky test", { userId: "room:x", platformContext: meshTaskFor("acme/widgets") as never });
+    expect(await boundRepo(store, "thread-access")).toEqual(widgets);
+    expect(turns[0]?.repo, "the runner clones and checks it before the model sees the task").toEqual(widgets);
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("a room task naming a repository the app doesn't cover is refused, and runs nothing", async () => {
+  const { app } = appWithPeople(true, {});
+  setGitHubApp(app);
+  try {
+    const { reply, turns } = await chat("Fix it", { userId: "room:x", platformContext: meshTaskFor("acme/secret") as never });
+    expect(reply).toContain("isn't installed on acme/secret");
+    expect(turns).toHaveLength(0);
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("an unbound room task is bound to the first repository it checks out, and held to it", async () => {
+  const { app } = appWithPeople(true, {}, { "GET /repos/acme/gadgets": { body: { full_name: "acme/gadgets", permissions: { push: true } } } });
+  setGitHubApp(app);
+  try {
+    const recorded: unknown[] = [];
+    setSessionEnv("sess_room_first", {
+      ...getSessionEnv("sess_room_first"),
+      requester: ROOM,
+      repo: undefined,
+      bindRepo: async (spec) => void recorded.push(spec),
+    });
+    const checkout = checkoutRepo("sess_room_first").run as unknown as (ctx: unknown) => Promise<unknown>;
+    await checkout({ data: { repo: "acme/widgets" }, log: { info() {} }, harness: { sandbox: recordingSandbox().sandbox } });
+    expect(recorded, "the conversation is bound for later turns").toEqual([widgets]);
+
+    const push = pushBranch("sess_room_first").run as unknown as (ctx: unknown) => Promise<unknown>;
+    await expect(push({ data: { repo: "acme/gadgets", branch: "fix/x" }, harness: { sandbox: checkoutSandbox().sandbox } }), "even within the same turn").rejects.toThrow(
+      "bound to acme/widgets",
+    );
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("the runner gives a turn a binder that records the repository in the store", async () => {
+  const store = new InMemoryStore();
+  const runner = new SessionRunner(new SessionRegistry(), store, new InMemoryResultStore());
+  await runner.continueSession("sess_binder", { prompt: "hi", userKey: "room:x", requester: ROOM }).catch(() => undefined);
+  await getSessionEnv("sess_binder").bindRepo?.(widgets);
+  expect(await boundRepo(store, "sess_binder"), "the next turn of this conversation reads it back").toEqual(widgets);
 });

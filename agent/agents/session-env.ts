@@ -58,6 +58,8 @@ export interface SessionEnv {
   githubApp?: AppSummary;
   /** The repo this thread is bound to, if any. */
   repo?: RepoSpec;
+  /** Binds this conversation to `spec` for later turns: how a room task's first repository becomes its only one. */
+  bindRepo?: (spec: RepoSpec) => Promise<void>;
   /** Messaging/platform identity that owns the session (telemetry attribution). */
   userId?: string;
   /** Who asked for this turn: checked before Ada works in a repository, and credited on pull requests. */

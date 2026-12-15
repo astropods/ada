@@ -30,7 +30,7 @@
 
 import type { AgentAdapter, StreamHooks, StreamOptions } from "@astropods/adapter-core";
 import { EventType } from "../types/agui.ts";
-import type { RepoSpec } from "../session/repo.ts";
+import { parseRepoSpec, type RepoSpec } from "../session/repo.ts";
 import { bindRepo, boundRepo, parseWorkOn } from "../session/work-on.ts";
 import type { SessionRunner } from "../session/runner.ts";
 import { checkUploadLimits } from "../session/uploads.ts";
@@ -184,7 +184,10 @@ export function messagingRequester(options: StreamOptions): Requester {
       const meta = JSON.parse(data.mesh_metadata ?? "{}") as {
         on_behalf_of?: { kind?: string; id?: string };
         room_task_id?: string;
+        repository?: string;
       };
+      const repository = meta.repository ? parseRepoSpec(meta.repository) : null;
+      if (repository) requester.repository = repository;
       if (meta.on_behalf_of?.kind && meta.on_behalf_of.id) {
         requester.onBehalfOf = { kind: meta.on_behalf_of.kind, id: meta.on_behalf_of.id };
       }
@@ -500,8 +503,21 @@ export class AdaMessagingAdapter implements AgentAdapter {
       return;
     }
 
-    const repo = await this.boundRepo(options.conversationId);
     const requester = messagingRequester(options);
+    if (requester.kind === "room" && requester.repository) {
+      const binding = await bindRepo({
+        store: this.store,
+        conversationId: options.conversationId,
+        spec: requester.repository,
+        requester,
+      });
+      if (!binding.ok) {
+        hooks.onChunk(binding.message);
+        hooks.onFinish();
+        return;
+      }
+    }
+    const repo = await this.boundRepo(options.conversationId);
     const github = getGitHubApp();
     if (repo && github) {
       const access = await github.checkAccess(requester, repo);

@@ -16,7 +16,7 @@
 import { defineTool } from "@flue/runtime";
 import * as v from "valibot";
 import { cloneCommand, parseRepoSpec, pushCommand } from "../session/repo.ts";
-import { getSessionEnv, setCheckoutDir } from "./session-env.ts";
+import { getCheckoutDir, getSessionEnv, setCheckoutDir, setSessionEnv } from "./session-env.ts";
 import { getGitHubApp, SETUP_PATH, type AdaGitHubApp } from "../auth/github-app.ts";
 import { attribution, withAttribution } from "../auth/repo-access.ts";
 import { signInMessage } from "../auth/sign-in.ts";
@@ -50,6 +50,10 @@ async function authorizedRepo(
   const access = await github.checkAccess(env.requester, spec);
   if (!access.ok) throw new Error(access.message);
   const token = await github.tokenFor(spec);
+  if (env.requester?.kind === "room" && !bound) {
+    await env.bindRepo?.(spec);
+    setSessionEnv(instanceId, { ...getSessionEnv(instanceId), repo: spec });
+  }
   return { github, spec, token, login: access.login };
 }
 
@@ -163,7 +167,15 @@ export function pushBranch(instanceId: string) {
       if (!BRANCH.test(data.branch)) throw new Error(`"${data.branch}" is not a branch name I can push.`);
       const { spec, token } = await authorizedRepo(instanceId, data.repo);
       const sandbox = harness.sandbox;
-      const dir = (await sandbox.exists(`${spec.repo}/.git`)) ? spec.repo : (await sandbox.exists(".git")) ? "." : null;
+      const env = getSessionEnv(instanceId);
+      const here =
+        getCheckoutDir(instanceId)?.toLowerCase() === spec.repo.toLowerCase() ||
+        `${env.repo?.owner}/${env.repo?.repo}`.toLowerCase() === `${spec.owner}/${spec.repo}`.toLowerCase();
+      const dir = (await sandbox.exists(`${spec.repo}/.git`))
+        ? spec.repo
+        : here && (await sandbox.exists(".git"))
+          ? "."
+          : null;
       if (!dir) throw new Error(`There's no checkout of ${spec.owner}/${spec.repo}. Clone it with checkout_repo first.`);
       // owner, repo and branch are validated above, so they hold no shell metacharacters.
       const result = await sandbox.exec(pushCommand(spec, dir, data.branch), {

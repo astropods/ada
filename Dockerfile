@@ -27,9 +27,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # git uses gh's credential helper for github.com; gh vends whatever token is in
-# GH_TOKEN at runtime: the sandbox env carries the GitHub App's installation
-# token there (agent/config/model.ts). No static token baked in; nothing to
-# strip if a session is unauthenticated.
+# GH_TOKEN for that one command. The sandbox env never holds a token
+# (agent/config/model.ts): only checkout_repo and push_branch set GH_TOKEN, per
+# command, to a token scoped to one repository. No static token baked in.
 RUN git config --system credential."https://github.com".helper "!gh auth git-credential"
 
 WORKDIR /app

@@ -1036,8 +1036,11 @@ Public repositories stay readable with plain `git` and `gh`.
   `credential.*`, `http.*` or a hook path, or turns on
   `extensions.worktreeConfig`, since a `-c` flag can't override those.
 - A room task passes the access check, since room authorization decided who
-  may assign it. When it's bound to a repository, the tools work on that
-  repository only.
+  may assign it, and works in one repository. When the room names one
+  (`repository` in the mesh task's metadata: the creating observer's, or that
+  of the observer that started the task's chain), Ada binds the task to it
+  before the turn. Otherwise the first repository it checks out, pushes or
+  opens a pull request on binds it. The tools refuse every other repository.
 
 The per-person connect flow this replaced kept users' access and refresh
 tokens, and the old app's client secret, in plaintext in Postgres. Startup
@@ -1109,8 +1112,9 @@ longer read.
 deployed with the `mesh` adapter (chosen at deploy time: blueprint/v1 has no
 `agent.interfaces.adapters`), a room's observer sends a `code.pr` task as an
 ordinary conversation whose text is the task's title and description. Ada
-treats it like any request: it checks out the repository the prompt names and
-opens a pull request as the app.
+treats it like any request and opens a pull request as the app, in one
+repository: the one the task's metadata names (`repository`), bound before
+the turn, or else the first one it checks out (see "What a token can reach").
 
 ## Durable conversations
 

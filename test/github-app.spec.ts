@@ -141,7 +141,7 @@ function recordingSandbox() {
 }
 
 async function runCheckout(repo: string, sandbox: ReturnType<typeof recordingSandbox>["sandbox"]) {
-  setSessionEnv("sess_gh_checkout", { ...getSessionEnv("sess_gh_checkout"), requester: { kind: "room" } });
+  setSessionEnv("sess_gh_checkout", { ...getSessionEnv("sess_gh_checkout"), requester: { kind: "room" }, repo: undefined });
   const tool = checkoutRepo("sess_gh_checkout");
   const run = tool.run as unknown as (ctx: unknown) => Promise<unknown>;
   return run({ data: { repo }, log: { info: () => undefined }, harness: { sandbox } });

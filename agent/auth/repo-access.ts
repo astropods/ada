@@ -10,6 +10,8 @@ import { SignInRequiredError, type GitHubAppUsers } from "@astropods/github-apps
 import type { RepoSpec } from "../session/repo.ts";
 
 export const ACCESS_TTL_MS = 5 * 60_000;
+/** A refusal is remembered briefly, so access granted on GitHub takes effect soon. */
+export const DENIED_TTL_MS = 30_000;
 
 const API_URL = "https://api.github.com";
 const WEB_URL = "https://github.com";
@@ -26,7 +28,13 @@ export type Requester =
       /** Whether a reply reaches this person only, so a sign-in link may go in it. */
       private: boolean;
     }
-  | { kind: "room"; roomTaskId?: string; onBehalfOf?: { kind: string; id: string } };
+  | {
+      kind: "room";
+      roomTaskId?: string;
+      onBehalfOf?: { kind: string; id: string };
+      /** The repository the room names for this task: its observer's, or its chain's. */
+      repository?: RepoSpec;
+    };
 
 export type AccessVerdict = { ok: true; login?: string } | { ok: false; message: string };
 
@@ -78,7 +86,7 @@ export function createRepoAccess(deps: RepoAccessDeps): RepoAccess {
 
     const cacheKey = `${requester.key}\n${name.toLowerCase()}`;
     const hit = cache.get(cacheKey);
-    if (hit && now() - hit.at < ACCESS_TTL_MS) return verdict(hit.push, hit.login, name, hit.hidden);
+    if (hit && now() - hit.at < (hit.push ? ACCESS_TTL_MS : DENIED_TTL_MS)) return verdict(hit.push, hit.login, name, hit.hidden);
 
     let token: string;
     let login: string | undefined;
@@ -105,6 +113,13 @@ export function createRepoAccess(deps: RepoAccessDeps): RepoAccess {
     if (res.status === 401) {
       await res.body?.cancel();
       return signInVerdict(requester, name);
+    }
+    const rateLimited =
+      (res.status === 403 || res.status === 429) &&
+      (res.headers.get("x-ratelimit-remaining") === "0" || res.headers.has("retry-after"));
+    if (rateLimited) {
+      await res.body?.cancel();
+      return { ok: false, message: `GitHub is rate-limiting me, so I couldn't check your access to ${name}. Try again in a minute.` };
     }
     let push: boolean;
     let hidden = false;

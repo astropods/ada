@@ -48,6 +48,7 @@ import {
 import { resolveModel, sandboxEnv } from "../config/model.ts";
 import { getGitHubApp, type TurnGitHub } from "../auth/github-app.ts";
 import { RepoAccessDeniedError, type Requester } from "../auth/repo-access.ts";
+import { recordBinding } from "./work-on.ts";
 import { runLimiter } from "../concurrency.ts";
 import {
   addTurnUsage,
@@ -456,6 +457,7 @@ export class SessionRunner {
       githubConnected: Boolean(githubToken),
       githubApp: github.app,
       repo: opts.repo,
+      bindRepo: (spec) => recordBinding(this.store, instanceId, spec),
       userId: opts.userId,
       requester: opts.requester,
     });
