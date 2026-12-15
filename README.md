@@ -601,7 +601,7 @@ for `getThreadHistory`, so the messages are sorted oldest-first on the protobuf
 `timestamp` they all carry, and fall back to the platform's order only when
 none is supplied.
 
-**One thread = one task = one repo.** In a thread or a web chat, bind the repo once:
+**One thread = one task = one repo.** In a thread or a web chat, bind the repo once (or let the first repository Ada checks out bind it):
 
 ```
 work on owner/repo        (or: /work owner/repo)
@@ -1035,12 +1035,16 @@ Public repositories stay readable with plain `git` and `gh`.
   `config.worktree`, or a file either includes) sets `url.*`, `include.*`,
   `credential.*`, `http.*` or a hook path, or turns on
   `extensions.worktreeConfig`, since a `-c` flag can't override those.
+- **One repository per conversation, for everyone.** A conversation is bound
+  to a repository by `work on`, by its room (a room task's `repository`
+  metadata: the creating observer's, or that of the observer that started the
+  task's chain), or else by the first repository a tool works on. The tools
+  claim that first binding before they wait on anything, so two parallel calls
+  can't bind two repositories, and release it if the check fails. Once bound,
+  every later turn re-runs the access check for whoever is asking, and the
+  tools refuse every other repository.
 - A room task passes the access check, since room authorization decided who
-  may assign it, and works in one repository. When the room names one
-  (`repository` in the mesh task's metadata: the creating observer's, or that
-  of the observer that started the task's chain), Ada binds the task to it
-  before the turn. Otherwise the first repository it checks out, pushes or
-  opens a pull request on binds it. The tools refuse every other repository.
+  may assign it.
 
 The per-person connect flow this replaced kept users' access and refresh
 tokens, and the old app's client secret, in plaintext in Postgres. Startup

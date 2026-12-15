@@ -145,7 +145,7 @@ test("the answer is cached per person and repository for a few minutes", async (
 function appWithPeople(push: boolean, signedIn: Record<string, { login: string; token: string }>, extra: Record<string, Reply> = {}) {
   const { app, calls } = appWith({ ...installedRoutes(() => ["acme/widgets"]), ...repoRoute(push), ...extra });
   const checked: Array<{ requester?: Requester; repo: string }> = [];
-  const access = createRepoAccess({ users: fakeUsers(signedIn).users, fetch: fakeGitHub(repoRoute(push)).impl });
+  const access = createRepoAccess({ users: fakeUsers(signedIn).users, fetch: fakeGitHub({ ...repoRoute(push), ...extra }).impl });
   const wired: AdaGitHubApp = {
     ...app,
     checkAccess: (requester, spec) => {
@@ -777,4 +777,70 @@ test("the runner gives a turn a binder that records the repository in the store"
   await runner.continueSession("sess_binder", { prompt: "hi", userKey: "room:x", requester: ROOM }).catch(() => undefined);
   await getSessionEnv("sess_binder").bindRepo?.(widgets);
   expect(await boundRepo(store, "sess_binder"), "the next turn of this conversation reads it back").toEqual(widgets);
+});
+
+/* One rule for every conversation: at most one repository, bound on first use, before the first await. */
+
+const gadgetsPush = {
+  "GET /repos/acme/gadgets": { body: { full_name: "acme/gadgets", permissions: { push: true } } },
+  "GET /installation/repositories": {
+    body: { total_count: 2, repository_selection: "selected", repositories: [{ full_name: "acme/widgets" }, { full_name: "acme/gadgets" }] },
+  },
+};
+
+function freshSession(id: string, requester: Requester) {
+  const recorded: unknown[] = [];
+  setSessionEnv(id, { ...getSessionEnv(id), requester, repo: undefined, bindRepo: async (spec) => void recorded.push(spec) });
+  return recorded;
+}
+
+test("a person's conversation is bound to the first repository it checks out, so later turns are checked against it", async () => {
+  const { app } = appWithPeople(true, { "U-alice": { login: "alice", token: "ghu_alice" } }, gadgetsPush);
+  setGitHubApp(app);
+  try {
+    const recorded = freshSession("sess_person_first", ALICE);
+    const checkout = checkoutRepo("sess_person_first").run as unknown as (ctx: unknown) => Promise<unknown>;
+    await checkout({ data: { repo: "acme/widgets" }, log: { info() {} }, harness: { sandbox: recordingSandbox().sandbox } });
+    expect(recorded, "stored, so every later turn in this conversation runs the access check for whoever asks").toEqual([widgets]);
+
+    await expect(
+      checkout({ data: { repo: "acme/gadgets" }, log: { info() {} }, harness: { sandbox: recordingSandbox().sandbox } }),
+    ).rejects.toThrow("This conversation works on acme/widgets");
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("two parallel tool calls can't bind a conversation to two repositories", async () => {
+  const { app } = appWithPeople(true, {}, gadgetsPush);
+  setGitHubApp(app);
+  try {
+    const recorded = freshSession("sess_room_race", ROOM);
+    const checkout = checkoutRepo("sess_room_race").run as unknown as (ctx: unknown) => Promise<unknown>;
+    const results = await Promise.allSettled(
+      ["acme/widgets", "acme/gadgets"].map((repo) =>
+        checkout({ data: { repo }, log: { info() {} }, harness: { sandbox: recordingSandbox().sandbox } }),
+      ),
+    );
+    expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(recorded, "exactly one binding is stored").toHaveLength(1);
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("a refused first call doesn't hold the conversation, so the next repository can still bind it", async () => {
+  const { app } = appWithPeople(false, { "U-alice": { login: "alice", token: "ghu_alice" } }, gadgetsPush);
+  setGitHubApp(app);
+  try {
+    const recorded = freshSession("sess_person_release", ALICE);
+    const checkout = checkoutRepo("sess_person_release").run as unknown as (ctx: unknown) => Promise<unknown>;
+    await expect(
+      checkout({ data: { repo: "acme/widgets" }, log: { info() {} }, harness: { sandbox: recordingSandbox().sandbox } }),
+    ).rejects.toThrow("can't push to acme/widgets");
+    await checkout({ data: { repo: "acme/gadgets" }, log: { info() {} }, harness: { sandbox: recordingSandbox().sandbox } });
+    expect(recorded).toEqual([{ owner: "acme", repo: "gadgets" }]);
+  } finally {
+    setGitHubApp(null);
+  }
 });

@@ -18,7 +18,7 @@ import * as v from "valibot";
 import { cloneCommand, parseRepoSpec, pushCommand } from "../session/repo.ts";
 import { getCheckoutDir, getSessionEnv, setCheckoutDir, setSessionEnv } from "./session-env.ts";
 import { getGitHubApp, SETUP_PATH, type AdaGitHubApp } from "../auth/github-app.ts";
-import { attribution, withAttribution } from "../auth/repo-access.ts";
+import { attribution, withAttribution, type AccessVerdict } from "../auth/repo-access.ts";
 import { signInMessage } from "../auth/sign-in.ts";
 import type { RepoSpec } from "../session/repo.ts";
 import { resolveBaseUrl } from "../auth/base-url.ts";
@@ -42,18 +42,26 @@ async function authorizedRepo(
   }
   const env = getSessionEnv(instanceId);
   const bound = env.repo;
-  if (env.requester?.kind === "room" && bound && `${bound.owner}/${bound.repo}`.toLowerCase() !== `${spec.owner}/${spec.repo}`.toLowerCase()) {
+  if (bound && `${bound.owner}/${bound.repo}`.toLowerCase() !== `${spec.owner}/${spec.repo}`.toLowerCase()) {
     throw new Error(
-      `This room task is bound to ${bound.owner}/${bound.repo}, so I won't work on ${spec.owner}/${spec.repo} in it.`,
+      env.requester?.kind === "room"
+        ? `This room task is bound to ${bound.owner}/${bound.repo}, so I won't work on ${spec.owner}/${spec.repo} in it.`
+        : `This conversation works on ${bound.owner}/${bound.repo}. Start a new one to work on ${spec.owner}/${spec.repo}.`,
     );
   }
-  const access = await github.checkAccess(env.requester, spec);
-  if (!access.ok) throw new Error(access.message);
-  const token = await github.tokenFor(spec);
-  if (env.requester?.kind === "room" && !bound) {
-    await env.bindRepo?.(spec);
-    setSessionEnv(instanceId, { ...getSessionEnv(instanceId), repo: spec });
+  // Claimed before the first await, so a parallel call for another repository sees it and is refused.
+  if (!bound) setSessionEnv(instanceId, { ...env, repo: spec });
+  let access: AccessVerdict;
+  let token: string;
+  try {
+    access = await github.checkAccess(env.requester, spec);
+    if (!access.ok) throw new Error(access.message);
+    token = await github.tokenFor(spec);
+  } catch (err) {
+    if (!bound) setSessionEnv(instanceId, { ...getSessionEnv(instanceId), repo: undefined });
+    throw err;
   }
+  if (!bound) await env.bindRepo?.(spec);
   return { github, spec, token, login: access.login };
 }
 
@@ -165,12 +173,13 @@ export function pushBranch(instanceId: string) {
     harness: true,
     async run({ data, harness }) {
       if (!BRANCH.test(data.branch)) throw new Error(`"${data.branch}" is not a branch name I can push.`);
+      // Read before authorizedRepo claims the repository: only a binding the turn started with was cloned at `.`.
+      const startedOn = getSessionEnv(instanceId).repo;
       const { spec, token } = await authorizedRepo(instanceId, data.repo);
       const sandbox = harness.sandbox;
-      const env = getSessionEnv(instanceId);
       const here =
         getCheckoutDir(instanceId)?.toLowerCase() === spec.repo.toLowerCase() ||
-        `${env.repo?.owner}/${env.repo?.repo}`.toLowerCase() === `${spec.owner}/${spec.repo}`.toLowerCase();
+        `${startedOn?.owner}/${startedOn?.repo}`.toLowerCase() === `${spec.owner}/${spec.repo}`.toLowerCase();
       const dir = (await sandbox.exists(`${spec.repo}/.git`))
         ? spec.repo
         : here && (await sandbox.exists(".git"))
