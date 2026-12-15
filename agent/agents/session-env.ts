@@ -49,14 +49,12 @@ export interface SessionEnv {
   remote?:
     | { kind: "container"; baseUrl: string; token?: string; subdir?: string }
     | { kind: "astro"; subdir?: string };
-  /** Scrubbed env for the sandbox, incl. the app's GH_TOKEN when installed. */
+  /** Scrubbed env for the sandbox: the app's bot as git author, and never a GitHub token. */
   sandboxEnv: Record<string, string | undefined>;
   /** Whether the GitHub App is configured on this deployment at all. */
   githubConfigured: boolean;
   /** Whether this turn holds an installation token, so `git`/`gh` act as the app. */
   githubConnected: boolean;
-  /** Whether the shell holds that token; only a room task's turn does. */
-  githubShell?: boolean;
   githubApp?: AppSummary;
   /** The repo this thread is bound to, if any. */
   repo?: RepoSpec;

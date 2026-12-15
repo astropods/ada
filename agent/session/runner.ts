@@ -361,7 +361,6 @@ export class SessionRunner {
     }
     const github: TurnGitHub = githubApp ? await githubApp.forTurn(opts.repo) : {};
     const githubToken = github.token;
-    const shellToken = shellTokenFor(opts.requester, githubToken);
     const gitIdentity = github.gitIdentity;
 
     // Clone the bound repo (if any) before the model sees the workspace, so the
@@ -390,7 +389,7 @@ export class SessionRunner {
         );
       }
       const token = process.env.SANDBOX_TOKEN;
-      const env = sandboxEnv({ githubToken: shellToken, gitIdentity });
+      const env = sandboxEnv({ gitIdentity });
 
       // On first need only: a turn with no repo and no uploads never touches it.
       let driver: SandboxDriver | undefined;
@@ -452,10 +451,9 @@ export class SessionRunner {
       surface: this.registry.kind(instanceId) ?? "browser",
       cwd: sandboxCwd,
       remote,
-      sandboxEnv: sandboxEnv({ githubToken: shellToken, gitIdentity }),
+      sandboxEnv: sandboxEnv({ gitIdentity }),
       githubConfigured: githubApp != null,
       githubConnected: Boolean(githubToken),
-      githubShell: Boolean(shellToken),
       githubApp: github.app,
       repo: opts.repo,
       userId: opts.userId,
@@ -601,7 +599,3 @@ export class SessionRunner {
 
 const WS_NS = "conv_workspace";
 
-/** The token a turn's shell holds. A person's pushes go through push_branch, which checks access. */
-export function shellTokenFor(requester: Requester | undefined, token: string | undefined): string | undefined {
-  return requester?.kind === "room" ? token : undefined;
-}

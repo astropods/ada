@@ -52,7 +52,7 @@ export interface RemoteSandboxOptions {
   /** Instance id — scopes every path to one conversation's workspace. */
   id: string;
   /**
-   * Env layered onto every command. Holds the user's GH_TOKEN when connected.
+   * Env layered onto every command; a tool's own command adds a scoped GH_TOKEN.
    * Sent PER REQUEST and never persisted by the service, so the credential
    * lives no longer than the command that needs it.
    */

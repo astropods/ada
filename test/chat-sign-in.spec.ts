@@ -189,7 +189,7 @@ test("Ada's agent registers github_sign_in", async () => {
 });
 
 test("the guidance sends sign-in requests to github_sign_in and no longer says nobody signs in", () => {
-  const guidance = githubPromptGuidance({ configured: true, connected: true, shell: false });
+  const guidance = githubPromptGuidance({ configured: true, connected: true });
   expect(guidance).toContain("`github_sign_in`");
   expect(guidance, "this line made Ada refuse a person asking for a link").not.toContain("no account for anyone to connect");
   expect(guidance).not.toContain("Nobody fixes this by connecting their own GitHub account");

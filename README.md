@@ -175,7 +175,7 @@ Reads, aborts and attachment fetches over the native router are untouched.
 | `GET  /sessions/:id/events` | SSE AG-UI stream; honours `Last-Event-ID` replay |
 | `GET  /conversations` | List handled conversations (admin-gated) |
 | `GET  /api/whoami` | Resolved identity + admin + the GitHub App's state |
-| `GET  /api/github/repos` | Repositories the GitHub App's installation covers |
+| `GET  /api/github/repos` | For an admin, every repository the installation covers; for anyone else, only those their signed-in GitHub account reaches through the app (`agent/auth/repo-list.ts`) |
 | `GET  /github-app` · `POST /github-app/create` · `GET /github-app/callback` · `GET /github-app/installed` | The GitHub App's setup page, served by `@astropods/github-appsdk` (admin-gated) |
 | `GET  /agents/ada/:id` · `/abort` · `/attachments/:aid` | Flue's native agent routes (`@flue/sdk`) — admin-gated, **read/abort only** |
 | `POST /agents/ada/:id` | **405** — native prompt dispatch is refused; use `POST /sessions` |
@@ -327,6 +327,7 @@ npm test                                       # or: npm run test:ui
 | `thread-context.spec.ts` | A Slack mention reads the thread in; an empty first read is retried (bounded), capped, and degrades when unavailable |
 | `native-router.spec.ts` | Native prompt dispatch is refused; a context-less render still selects the sandbox |
 | `chat-sign-in.spec.ts` | Chat sign-in is ready only once Ada created the app at this URL or a sign-in succeeded through it; until then links carry a pointer to `/github-app/chat-sign-in`, which gives the exact fix. `github_sign_in` mints a person's link only in a private chat, and the guidance sends sign-in requests to it |
+| `repo-list.spec.ts` | An admin sees the whole installation; a signed-in person sees only repositories their own GitHub account reaches; a person who isn't signed in sees none |
 | `work-on-web.spec.ts` | `work on` in the web app binds the repository with no model turn, and keeps one repository per conversation |
 | `background-turn.spec.ts` | `POST /sessions` returns before the turn settles; a pre-dispatch failure still reports |
 | `chat-brevity.spec.ts` | Slack gets the brevity instruction, the browser does not, and it survives follow-ups |
@@ -338,7 +339,7 @@ npm test                                       # or: npm run test:ui
 | `repo-rules.spec.ts` | Convention discovery: casing, nesting, symlinks, truncation |
 | `remote-sandbox.spec.ts` | The isolation boundary — containment and env leakage — over real HTTP |
 | `telemetry.spec.ts` | A real agent turn's trace: names, parenting, durations, no content capture |
-| `persistence.spec.ts` | Backend selection always; a real restart when `ADA_TEST_POSTGRES_HOST` is set |
+| `persistence.spec.ts` | Backend selection always; a real restart when `ADA_TEST_POSTGRES_HOST` is set; startup drops the per-person flow's plaintext GitHub tokens and old client secret (real Postgres) |
 
 Two habits worth keeping, both learned the hard way here:
 
@@ -556,8 +557,8 @@ That toggle is the dynamic-agent property the hooks API exists for: the flag is
 narrates the resource change to the model, so it knows its capabilities shifted.
 
 The Ada-specific one is `secrets-handling`. Ada's tool output is streamed to
-Slack and retained in a replayable event log, and a room task's sandbox env holds
-`GH_TOKEN` — so a casual `env`, `cat .env`, or `curl -v` publishes a live credential to
+Slack and retained in a replayable event log, and a command may carry a
+credential (a `checkout_repo` or `push_branch` token, or another secret) — so a casual `env`, `cat .env`, or `curl -v` publishes a live credential to
 everyone in the channel. The skill calls those commands out by name.
 
 ## Working on Slack (threads, repos, concurrency)
@@ -768,7 +769,7 @@ asserts both against the service over real HTTP:
   (a symlink leaving the workspace is rejected; one staying inside still works).
 - **Environment.** The service builds each command's env from an allowlist
   rather than inheriting its own, so a variable an operator adds to the
-  container never reaches a command the model runs. The user's `GH_TOKEN` is
+  container never reaches a command the model runs. A tool's `GH_TOKEN` is
   sent **per request** and never persisted, so it exists there only for the
   duration of the command using it.
 
@@ -1019,23 +1020,29 @@ unconfirmed again, since GitHub still points at the old address.
 
 #### What a token can reach
 
-- **A person's turn:** the shell holds no GitHub token. `checkout_repo` and
-  `push_branch` run git with a token scoped to the one repository the person
-  was checked for (`tokenFor` mints it with `repositories`), so anything that
-  reads it reaches only a repository they can already push to. The git that
-  carries it ignores the checkout's hooks and the sandbox's own git config, and
-  takes credentials only from `gh` (`safeGit` in `agent/session/repo.ts`).
-  `push_branch` refuses a checkout whose repository config (`.git/config`,
+No turn's shell holds a GitHub token, a person's or a room task's
+(`sandboxEnv` in `agent/config/model.ts` takes none). Ada clones with
+`checkout_repo`, pushes with `push_branch` and opens pull requests with
+`open_pull_request`. Each runs the access check, then hands git a token scoped
+to that one repository (`tokenFor` mints it with `repositories`), so anything
+that reads it reaches only a repository the requester was allowed to work in.
+Public repositories stay readable with plain `git` and `gh`.
+
+- The git that carries the token ignores the checkout's hooks and the
+  sandbox's own git config, and takes credentials only from `gh` (`safeGit` in
+  `agent/session/repo.ts`).
+- `push_branch` refuses a checkout whose repository config (`.git/config`,
   `config.worktree`, or a file either includes) sets `url.*`, `include.*`,
   `credential.*`, `http.*` or a hook path, or turns on
   `extensions.worktreeConfig`, since a `-c` flag can't override those.
-- **A room task's turn:** the shell holds the installation token as
-  `GH_TOKEN`, scoped to the room's bound repository when there is one, and
-  covering every installed repository otherwise. A room task bound to a
-  repository can use `checkout_repo`, `push_branch` and `open_pull_request`
-  on that repository only. Room authorization decided who
-  may assign the task; it doesn't limit which installed repository the task's
-  commands can reach.
+- A room task passes the access check, since room authorization decided who
+  may assign it. When it's bound to a repository, the tools work on that
+  repository only.
+
+The per-person connect flow this replaced kept users' access and refresh
+tokens, and the old app's client secret, in plaintext in Postgres. Startup
+drops that table and deletes that secret (`purgeLegacyGitHubCredentials` in
+`agent/store/postgres.ts`).
 
 ### Set it up
 

@@ -75,6 +75,7 @@ import { buildWatchUrl, getServerSecret, verifyLinkClaims, WATCH_TTL_MS } from "
 import { Authorizer, oidcIdentity, oidcEmail, tokenKind, type AuthzResult } from "./auth/authz.ts";
 import { SSE_HEADERS, frameLogged, sseHeartbeat, parseLastEventId } from "./transport/sse.ts";
 import { chatSignInPage, render401, renderPage } from "./transport/pages.ts";
+import { repoListFor } from "./auth/repo-list.ts";
 
 const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "public");
 
@@ -854,33 +855,10 @@ app.get("/api/whoami", async (c) => {
  * list them with a link to add or remove some on GitHub.
  */
 app.get("/api/github/repos", async (c) => {
-  const { allowed } = await resolveIdentity(c);
-  if (!allowed) return c.text("forbidden", 403);
+  const id = await resolveIdentity(c);
+  if (!id.allowed) return c.text("forbidden", 403);
   const github = getGitHubApp();
-  const status = await githubStatus(github);
-  if (!github || !status?.ready) {
-    return c.json({ configured: github != null, connected: false, installations: [], appSlug: status?.slug ?? null });
-  }
-  try {
-    const { repos, total, selection } = await github.repositories();
-    const manageUrl = status.manageUrl ?? status.installUrl;
-    return c.json({
-      configured: true,
-      connected: true,
-      installations: [
-        { account: status.owner, repositorySelection: selection, repos, totalRepos: total, manageUrl },
-      ],
-      appSlug: status.slug ?? null,
-    });
-  } catch (e) {
-    return c.json({
-      configured: true,
-      connected: false,
-      installations: [],
-      appSlug: status.slug ?? null,
-      error: (e as Error).message,
-    });
-  }
+  return c.json(await repoListFor(github, await githubStatus(github), { admin: mayAdminister(id), userKey: id.userKey }));
 });
 
 /**

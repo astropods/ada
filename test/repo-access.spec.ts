@@ -15,7 +15,7 @@ import { bindRepo, boundRepo, parseWorkOn } from "../agent/session/work-on.ts";
 import type { AguiEvent } from "../agent/types/agui.ts";
 import { AdaMessagingAdapter, messagingRequester } from "../agent/messaging/adapter.ts";
 import { SessionRegistry } from "../agent/session/registry.ts";
-import { SessionRunner, shellTokenFor, type TurnOpts } from "../agent/session/runner.ts";
+import { SessionRunner, type TurnOpts } from "../agent/session/runner.ts";
 import { InMemoryResultStore } from "../agent/persistence/results.ts";
 import { InMemoryStore } from "../agent/store/store.ts";
 import { appWith, config, fakeGitHub, installedRoutes, type Reply } from "./fake-github.ts";
@@ -366,7 +366,7 @@ test("open_pull_request refuses a person without push access and opens nothing",
   expect(pulls, "the write is never attempted").toHaveLength(0);
 });
 
-/* The shell: a person's turn holds no token, so a plain git push can't skip the check. */
+/* The shell holds no token on any turn, so a plain git push can't skip the check. */
 
 function checkoutSandbox() {
   const execs: Array<{ command: string; env?: Record<string, string> }> = [];
@@ -382,17 +382,11 @@ function checkoutSandbox() {
   };
 }
 
-test("a person's turn gives the shell no GitHub token; a room task's does", () => {
-  expect(shellTokenFor(ALICE, "ghs_app"), "a person pushes only through push_branch").toBeUndefined();
-  expect(shellTokenFor(undefined, "ghs_app"), "an unknown requester gets no token either").toBeUndefined();
-  expect(shellTokenFor(ROOM, "ghs_app"), "room authorization already chose who may assign the task").toBe("ghs_app");
-});
-
-test("the guidance tells a person's turn to push with push_branch, and a room task's to use git", () => {
-  const person = githubPromptGuidance({ configured: true, connected: true, shell: false });
-  expect(person).toContain("push ONLY with the `push_branch` tool");
-  const room = githubPromptGuidance({ configured: true, connected: true, shell: true });
-  expect(room).toContain("use `git`/`gh` normally");
+test("the guidance sends every push and pull request through the checked tools", () => {
+  const guidance = githubPromptGuidance({ configured: true, connected: true });
+  expect(guidance).toContain("push ONLY with the `push_branch` tool");
+  expect(guidance).toContain("Your shell is NOT authenticated");
+  expect(guidance, "no turn is told its shell can push").not.toContain("use `git`/`gh` normally");
 });
 
 test("push_branch pushes to the repository's own URL with the token for that command only", async () => {

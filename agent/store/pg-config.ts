@@ -8,7 +8,7 @@
  * of them connected and the other silently falling back.
  *
  * Table namespaces do not collide: Flue prefixes everything `flue_`, Ada owns
- * `github_tokens` and `kv`.
+ * `kv`.
  *
  * `KNOWLEDGE_DB_*` is accepted alongside `POSTGRES_*` because the platform has
  * injected both spellings depending on how the knowledge store is declared.

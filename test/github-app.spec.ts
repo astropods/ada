@@ -33,9 +33,8 @@ test("repository operations use the app's installation token and its bot as the 
   const listing = calls.find((c) => c.path === "/installation/repositories");
   expect(listing?.auth, "the coverage check asks GitHub as the installation").toBe(INSTALLATION_TOKEN);
 
-  const env = sandboxEnv({ githubToken: turn.token, gitIdentity: turn.gitIdentity }, {});
-  expect(env.GH_TOKEN).toBe(INSTALLATION_TOKEN);
-  expect(env.GITHUB_TOKEN).toBe(INSTALLATION_TOKEN);
+  const env = sandboxEnv({ gitIdentity: turn.gitIdentity }, {});
+  expect(env.GH_TOKEN, "the sandbox env never carries a token").toBeUndefined();
   expect(env.GIT_AUTHOR_NAME).toBe("ada-acme[bot]");
   expect(env.GIT_COMMITTER_EMAIL).toBe("9001+ada-acme[bot]@users.noreply.github.com");
 });
@@ -108,19 +107,21 @@ test("the runner refuses a bound repository the app doesn't cover, with the inst
   }
 });
 
-test("the runner hands the app's installation token to the turn's sandbox", async () => {
+test("the runner gives no turn's sandbox a GitHub token, a room task's included, and keeps the bot as git author", async () => {
   const { app } = appWith(installedRoutes(() => ["acme/widgets"]));
   setGitHubApp(app);
   try {
     const runner = new SessionRunner(new SessionRegistry(), new InMemoryStore(), new InMemoryResultStore());
-    await runner.continueSession("sess_gh_token", { prompt: "hello", userKey: "u", requester: { kind: "room" } }).catch(() => undefined);
-    const env = getSessionEnv("sess_gh_token");
-    expect(env.sandboxEnv.GH_TOKEN, "published before dispatch, whatever the model does next").toBe(
-      INSTALLATION_TOKEN,
-    );
-    expect(env.sandboxEnv.GIT_AUTHOR_NAME).toBe("ada-acme[bot]");
-    expect(env.githubConnected).toBe(true);
-    expect(env.githubApp?.slug).toBe("ada-acme");
+    const people = { room: { kind: "room" as const }, person: { kind: "person" as const, key: "u", label: "u", private: true } };
+    for (const [name, requester] of Object.entries(people)) {
+      const id = `sess_gh_shell_${name}`;
+      await runner.continueSession(id, { prompt: "hello", userKey: "u", requester }).catch(() => undefined);
+      const env = getSessionEnv(id);
+      expect(env.sandboxEnv.GH_TOKEN, `${name}: bash can't reach any repository; the checked tools carry scoped tokens`).toBeUndefined();
+      expect(env.sandboxEnv.GITHUB_TOKEN).toBeUndefined();
+      expect(env.sandboxEnv.GIT_AUTHOR_NAME).toBe("ada-acme[bot]");
+      expect(env.githubConnected).toBe(true);
+    }
   } finally {
     setGitHubApp(null);
   }

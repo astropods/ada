@@ -134,7 +134,6 @@ export function Ada({ id }: AgentProps) {
     githubPromptGuidance({
       configured: env.githubConfigured,
       connected: env.githubConnected,
-      shell: env.githubShell ?? false,
       app: env.githubApp,
     }),
   );

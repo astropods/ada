@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   NotReadyError,
+  SignInRequiredError,
   createGitHubApp,
   encryptedFileStore,
   memorySecretStore,
@@ -161,7 +162,10 @@ export interface AdaGitHubApp {
   forTurn(repo?: RepoSpec): Promise<TurnGitHub>;
   /** An installation token for `spec` alone, once the app covers it. */
   tokenFor(spec: RepoSpec): Promise<string>;
+  /** Every repository the installation covers: for admins only. */
   repositories(): Promise<InstallationRepos>;
+  /** The installation's repositories one person's GitHub account reaches, or null when they aren't signed in. */
+  repositoriesFor(userKey: string): Promise<InstallationRepos | null>;
   /** Whether `requester` may have Ada work in `spec`: push access for a person, always for a room task. */
   checkAccess(requester: Requester | undefined, spec: RepoSpec): Promise<AccessVerdict>;
   chatSignIn(): Promise<ChatSignInStatus>;
@@ -306,7 +310,7 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
     return (await res.json()) as T;
   }
 
-  async function listRepos(token: string): Promise<InstallationRepos> {
+  async function listRepos(token: string, path = "/installation/repositories"): Promise<InstallationRepos> {
     const repos: string[] = [];
     let total = 0;
     let selection: string | null = null;
@@ -315,7 +319,7 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
         total_count?: number;
         repository_selection?: string;
         repositories?: Array<{ full_name?: string }>;
-      }>(`/installation/repositories?per_page=100&page=${page}`, token);
+      }>(`${path}?per_page=100&page=${page}`, token);
       total = body.total_count ?? total;
       selection = body.repository_selection ?? selection;
       const batch = (body.repositories ?? []).map((r) => r.full_name).filter((n): n is string => Boolean(n));
@@ -323,6 +327,20 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
       if (batch.length < 100 || repos.length >= total) break;
     }
     return { selection, repos, total };
+  }
+
+  /** The installation's repositories this person's GitHub account can reach, or null when they aren't signed in. */
+  async function repositoriesFor(userKey: string): Promise<InstallationRepos | null> {
+    let userToken: string;
+    try {
+      userToken = await sdk.users.token(userKey);
+    } catch (err) {
+      if (err instanceof SignInRequiredError) return null;
+      throw err;
+    }
+    const s = await status();
+    if (s.installationId == null) return { selection: null, repos: [], total: 0 };
+    return listRepos(userToken, `/user/installations/${s.installationId}/repositories`);
   }
 
   async function coveredRepos(token: string, fresh: boolean): Promise<InstallationRepos> {
@@ -421,6 +439,7 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
     forTurn,
     tokenFor,
     repositories,
+    repositoriesFor,
     checkAccess: (requester, spec) => access.check(requester, spec),
     chatSignIn,
     chatSignInHint,

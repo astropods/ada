@@ -224,20 +224,15 @@ const SANDBOX_PASSTHROUGH = [
 
 /**
  * Env for the agent's sandbox: the allowlisted build/network vars plus, when
- * the GitHub App is installed, its installation token as `GH_TOKEN` and its bot
- * as the git author. A git credential helper baked into the image makes
- * `git`/`gh` act as the app.
+ * the GitHub App is installed, its bot as the git author. It never carries a
+ * GitHub token; the checked tools hand git a repository-scoped one per command.
  */
 export function sandboxEnv(
-  opts: { githubToken?: string; gitIdentity?: { name: string; email: string } } = {},
+  opts: { gitIdentity?: { name: string; email: string } } = {},
   env: NodeJS.ProcessEnv = process.env,
 ): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = {};
   for (const key of SANDBOX_PASSTHROUGH) if (env[key] != null) out[key] = env[key];
-  if (opts.githubToken) {
-    out.GH_TOKEN = opts.githubToken;
-    out.GITHUB_TOKEN = opts.githubToken;
-  }
   if (opts.gitIdentity) {
     out.GIT_AUTHOR_NAME = opts.gitIdentity.name;
     out.GIT_AUTHOR_EMAIL = opts.gitIdentity.email;

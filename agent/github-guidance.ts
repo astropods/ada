@@ -8,8 +8,6 @@ import type { AppSummary } from "./auth/github-app.ts";
 export function githubPromptGuidance(opts: {
   configured: boolean;
   connected: boolean;
-  /** Whether `git`/`gh` in the shell carry the app's token. */
-  shell?: boolean;
   app?: AppSummary;
 }): string {
   const base =
@@ -41,18 +39,16 @@ export function githubPromptGuidance(opts: {
   return (
     base +
     ` Ada's GitHub App is installed, and commits, pushes, pull requests and comments show as ${bot}. ` +
-    (opts.shell
-      ? "Your shell is authenticated as the app (GH_TOKEN is an installation token): use `git`/`gh` normally to clone, branch and push. "
-      : "Your shell is NOT authenticated: clone with `checkout_repo`, commit locally with `git`, and push ONLY with the " +
-        "`push_branch` tool, which checks that the person asking can push. A plain `git push` will fail. ") +
-    "Open pull requests ONLY with the `open_pull_request` tool, never `gh pr create`: it checks that the person " +
-    "asking can push to the repository and credits them in the body. " +
+    "Your shell is NOT authenticated to GitHub: clone with `checkout_repo`, commit locally with `git`, push ONLY with the " +
+    "`push_branch` tool, and open pull requests ONLY with the `open_pull_request` tool, never `git push` or `gh pr create`. " +
+    "Each checks that the person asking can push to the repository, and `open_pull_request` credits them in the body. " +
+    "Public repositories stay readable with plain `git` and `gh`. " +
     "If `checkout_repo`, `push_branch` or `open_pull_request` asks the person to sign in or says they can't push, " +
     "pass that message on as it is and stop. Do not work around it. " +
     `Your access is limited to the repositories in ${owner} that the app is INSTALLED on. ` +
-    "Do NOT fork: the app token cannot create forks and will get a 403. " +
-    "If a `git push` or `gh` call returns 403 or 'not found', or `checkout_repo` says the app isn't installed, " +
-    "do NOT retry, fork, or suggest a PAT. Tell the user that the app needs installing on that repository " +
-    `by an owner of ${owner}, at ${installUrl}. Signing in doesn't fix this: the app itself needs installing.`
+    "Do NOT fork: the app can't create forks. " +
+    "If `checkout_repo` says the app isn't installed on a repository, do NOT retry, fork, or suggest a PAT. " +
+    `Tell the user that the app needs installing on that repository by an owner of ${owner}, at ${installUrl}. ` +
+    "Signing in doesn't fix this: the app itself needs installing."
   );
 }

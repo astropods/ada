@@ -270,11 +270,12 @@ function actionLink(container, label, href, external){
 // the list rather than breaking the panel.
 async function renderRepos(dl, actions){
   const gh = await (await fetch("/api/github/repos")).json();
+  if (gh.signInRequired){ row(dl, "repos", "send \"sign in github\" in the chat to see the ones you can use"); return; }
   const insts = gh.installations || [];
   const repos = insts.flatMap((i) => i.repos || []);
   const total = insts.reduce((n, i) => n + (i.totalRepos || 0), 0);
   if (repos.length){
-    const dt = document.createElement("dt"); dt.textContent = "repos";
+    const dt = document.createElement("dt"); dt.textContent = gh.scope === "yours" ? "your repos" : "repos";
     const dd = document.createElement("dd");
     const ul = document.createElement("ul"); ul.className = "repo-list";
     for (const r of repos){ const li = document.createElement("li"); li.textContent = r; ul.appendChild(li); }
@@ -285,11 +286,11 @@ async function renderRepos(dl, actions){
     }
     dl.appendChild(dt); dl.appendChild(dd);
   }
-  if (insts.length){
-    for (const i of insts){
+  if (insts.some((i) => i.manageUrl)){
+    for (const i of insts.filter((i) => i.manageUrl)){
       actionLink(actions, `Manage ${i.account || "repos"} on GitHub →`, i.manageUrl, true);
     }
-  } else if (gh.appSlug){
+  } else if (gh.appSlug && gh.scope !== "yours"){
     actionLink(actions, "Add a repository on GitHub →", `https://github.com/apps/${gh.appSlug}/installations/new`, true);
   }
 }
