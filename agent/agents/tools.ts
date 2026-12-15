@@ -40,7 +40,14 @@ async function authorizedRepo(
         `An admin sets up Ada's GitHub App at ${resolveBaseUrl()}${SETUP_PATH}.`,
     );
   }
-  const access = await github.checkAccess(getSessionEnv(instanceId).requester, spec);
+  const env = getSessionEnv(instanceId);
+  const bound = env.repo;
+  if (env.requester?.kind === "room" && bound && `${bound.owner}/${bound.repo}`.toLowerCase() !== `${spec.owner}/${spec.repo}`.toLowerCase()) {
+    throw new Error(
+      `This room task is bound to ${bound.owner}/${bound.repo}, so I won't work on ${spec.owner}/${spec.repo} in it.`,
+    );
+  }
+  const access = await github.checkAccess(env.requester, spec);
   if (!access.ok) throw new Error(access.message);
   const token = await github.tokenFor(spec);
   return { github, spec, token, login: access.login };

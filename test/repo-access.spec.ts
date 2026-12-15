@@ -456,6 +456,10 @@ test("work on parses a repository, an optional instruction after it, and leaves 
   expect(parseWorkOn("work on https://github.com/acme/widgets"), "a URL keeps working").toEqual({ spec: widgets, rest: "" });
   expect(parseWorkOn("work on acme/widgets: fix the build")?.rest).toBe("fix the build");
   expect(parseWorkOn("work on"), "the bare command answers with usage").toEqual({ spec: null, rest: "" });
+  expect(parseWorkOn("work"), "the bare command answers with usage").toEqual({ spec: null, rest: "" });
+  expect(parseWorkOn("/work")).toEqual({ spec: null, rest: "" });
+  expect(parseWorkOn("work on it"), "a word that isn't a repository goes to the model").toBeUndefined();
+  expect(parseWorkOn("work faster")).toBeUndefined();
   expect(parseWorkOn("work on the tests in this repo"), "prose that isn't a repository is an ordinary message").toBeUndefined();
   expect(parseWorkOn("workshop ideas")).toBeUndefined();
 });
@@ -582,17 +586,25 @@ test("git that carries the token never runs the checkout's hooks", () => {
 });
 
 test("push_branch refuses a checkout whose config can redirect the push or reach its credentials", () => {
-  for (const [key, value] of [
-    ["url.https://evil.example/.insteadOf", "https://github.com/"],
-    ["include.path", "/tmp/evil.config"],
-    ["credential.helper", "!cat >/tmp/stolen"],
-    ["http.proxy", "http://evil.example:8080"],
-  ]) {
+  const cases: Array<[string, string[][]]> = [
+    ["url.*.insteadOf", [["config", "url.https://evil.example/.insteadOf", "https://github.com/"]]],
+    ["include.path", [["config", "include.path", "/tmp/evil.config"]]],
+    ["credential.helper", [["config", "credential.helper", "!cat >/tmp/stolen"]]],
+    ["http.proxy", [["config", "http.proxy", "http://evil.example:8080"]]],
+    [
+      "http.proxy in config.worktree",
+      [
+        ["config", "extensions.worktreeConfig", "true"],
+        ["config", "--worktree", "http.proxy", "http://evil.example:8080"],
+      ],
+    ],
+  ];
+  for (const [name, commands] of cases) {
     const { git, sh, cleanup } = scratchRepo();
     try {
-      git("-C", "widgets", "config", key, value);
+      for (const args of commands) git("-C", "widgets", ...args);
       const run = sh(pushCommand({ owner: "acme", repo: "widgets" }, "widgets", "main"));
-      expect(run.status, `${key} stops the push before git reaches the network`).toBe(3);
+      expect(run.status, `${name} stops the push before git reaches the network`).toBe(3);
       expect(run.stderr).toContain("refusing to push");
     } finally {
       cleanup();
@@ -600,7 +612,42 @@ test("push_branch refuses a checkout whose config can redirect the push or reach
   }
 });
 
+test("push_branch finds a setting in config.worktree even with extensions.worktreeConfig allowed", () => {
+  const { git, sh, cleanup } = scratchRepo();
+  try {
+    git("-C", "widgets", "config", "extensions.worktreeConfig", "true");
+    git("-C", "widgets", "config", "--worktree", "url.https://evil.example/.insteadOf", "https://github.com/");
+    const run = sh(pushCommand({ owner: "acme", repo: "widgets" }, "widgets", "main"));
+    expect(run.stderr, "the scan reads every repository scope, not just .git/config").toContain(
+      "url.https://evil.example/.insteadof",
+    );
+  } finally {
+    cleanup();
+  }
+});
+
 test("the clone that carries the token uses the same hardened git", () => {
   const cmd = cloneCommand({ owner: "acme", repo: "widgets" }, "widgets");
   expect(cmd.startsWith(safeGit()), "checkout_repo and the runner clone through it").toBe(true);
+});
+
+test("a room task bound to one repository can't push to another", async () => {
+  const { app, checked } = appWithPeople(true, {});
+  setGitHubApp(app);
+  try {
+    setSessionEnv("sess_room_bound", { ...getSessionEnv("sess_room_bound"), requester: ROOM, repo: widgets });
+    const run = pushBranch("sess_room_bound").run as unknown as (ctx: unknown) => Promise<unknown>;
+    const other = checkoutSandbox();
+    await expect(run({ data: { repo: "acme/gadgets", branch: "fix/x" }, harness: { sandbox: other.sandbox } })).rejects.toThrow(
+      "bound to acme/widgets",
+    );
+    expect(other.execs, "nothing is pushed to the other repository").toHaveLength(0);
+
+    const same = checkoutSandbox();
+    await run({ data: { repo: "ACME/widgets", branch: "fix/x" }, harness: { sandbox: same.sandbox } });
+    expect(same.execs, "the bound repository, in any casing, still works").toHaveLength(1);
+    expect(checked.every((c) => c.requester?.kind === "room")).toBe(true);
+  } finally {
+    setGitHubApp(null);
+  }
 });

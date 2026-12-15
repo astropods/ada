@@ -12,7 +12,7 @@ export const WORK_ON_USAGE =
   "One repo per thread. Start a new thread for a different repo or task.";
 
 export interface WorkOn {
-  /** The repository named, or null for the bare command (answer with usage). */
+  /** The repository named, or null for the bare `work` / `work on` (answer with usage). */
   spec: RepoSpec | null;
   /** An instruction after the repository, run once the binding succeeds. */
   rest: string;
@@ -22,10 +22,10 @@ export interface WorkOn {
 export function parseWorkOn(text: string): WorkOn | undefined {
   const m = text.trim().match(/^\/?work(?:\s+on)?(?:\s+(\S+?)[,;:]?(?=\s|$))?(?:\s+([\s\S]*))?$/i);
   if (!m) return undefined;
-  const spec = m[1] ? parseRepoSpec(m[1]) : null;
-  const rest = (m[2] ?? "").trim();
-  if (!spec && rest) return undefined;
-  return { spec, rest };
+  if (!m[1]) return m[2]?.trim() ? undefined : { spec: null, rest: "" };
+  const spec = parseRepoSpec(m[1]);
+  if (!spec) return undefined;
+  return { spec, rest: (m[2] ?? "").trim() };
 }
 
 export async function boundRepo(store: Store, conversationId: string): Promise<RepoSpec | undefined> {

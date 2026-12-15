@@ -608,7 +608,9 @@ work on owner/repo, fix the flaky login test
 ```
 
 With an instruction after the repository, Ada binds it first, then runs the
-instruction on it. Prose such as "work on the tests" is an ordinary message.
+instruction on it. Only the bare `work` or `work on` answers with usage; a
+word that isn't a repository, as in "work on it" or "work on the tests", makes
+it an ordinary message.
 Slack and the web app share the parser and the binding (`agent/session/work-on.ts`).
 
 Ada clones it into that thread's workspace and reuses the checkout across turns
@@ -1023,12 +1025,15 @@ unconfirmed again, since GitHub still points at the old address.
   reads it reaches only a repository they can already push to. The git that
   carries it ignores the checkout's hooks and the sandbox's own git config, and
   takes credentials only from `gh` (`safeGit` in `agent/session/repo.ts`).
-  `push_branch` refuses a checkout whose `.git/config` sets `url.*`,
-  `include.*`, `credential.*`, `http.*` or a hook path, since a `-c` flag can't
-  override those.
+  `push_branch` refuses a checkout whose repository config (`.git/config`,
+  `config.worktree`, or a file either includes) sets `url.*`, `include.*`,
+  `credential.*`, `http.*` or a hook path, or turns on
+  `extensions.worktreeConfig`, since a `-c` flag can't override those.
 - **A room task's turn:** the shell holds the installation token as
   `GH_TOKEN`, scoped to the room's bound repository when there is one, and
-  covering every installed repository otherwise. Room authorization decided who
+  covering every installed repository otherwise. A room task bound to a
+  repository can use `checkout_repo`, `push_branch` and `open_pull_request`
+  on that repository only. Room authorization decided who
   may assign the task; it doesn't limit which installed repository the task's
   commands can reach.
 

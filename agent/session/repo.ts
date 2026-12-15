@@ -65,23 +65,31 @@ export const SAFE_GIT_ARGS = [
   "-c", "credential.helper=!gh auth git-credential",
 ] as const;
 
-/** `git` with those settings, as a shell prefix, on a PATH a sandbox user can't write to. */
-export function safeGit(): string {
+/** `git` with `SAFE_GIT_ENV` only, as a shell prefix, on a PATH a sandbox user can't write to. */
+function envGit(): string {
   const env = Object.entries(SAFE_GIT_ENV).map(([k, v]) => `${k}=${v}`).join(" ");
-  return `env ${env} PATH=/usr/local/bin:/usr/bin:/bin git ${SAFE_GIT_ARGS.map(shellQuote).join(" ")}`;
+  return `env ${env} PATH=/usr/local/bin:/usr/bin:/bin git`;
+}
+
+/** `git` with those settings, as a shell prefix. */
+export function safeGit(): string {
+  return `${envGit()} ${SAFE_GIT_ARGS.map(shellQuote).join(" ")}`;
 }
 
 /**
- * Keys in a checkout's own `.git/config` that can redirect a push or reach its
- * credentials, which `-c` can't override: `url.*.insteadOf`, includes, helpers, proxies.
+ * Keys in a checkout's own config (`.git/config`, `config.worktree`, or a file
+ * either includes) that can redirect a push or reach its credentials, which
+ * `-c` can't override: `url.*.insteadOf`, includes, helpers, proxies.
  */
-const UNSAFE_LOCAL_CONFIG = "^(url|include|includeif|credential|http|protocol)\\.|^core\\.(hookspath|sshcommand|askpass|fsmonitor|gitproxy)$";
+const UNSAFE_REPO_CONFIG =
+  "^(url|include|includeif|credential|http|protocol)\\.|^core\\.(hookspath|sshcommand|askpass|fsmonitor|gitproxy)$|^extensions\\.worktreeconfig$";
 
 /** Push `branch` of the checkout in `dir` to the repository's own URL, refusing a checkout configured to divert it. */
 export function pushCommand(spec: RepoSpec, dir: string, branch: string): string {
   const ref = `refs/heads/${branch}`;
+  // Every repository scope: user and system config are already off, and the -c flags would show up here.
   return (
-    `unsafe=$(${safeGit()} -C ${dir} config --local --name-only --get-regexp '${UNSAFE_LOCAL_CONFIG}'); ` +
+    `unsafe=$(${envGit()} -C ${dir} config --name-only --get-regexp '${UNSAFE_REPO_CONFIG}'); ` +
     `if [ -n "$unsafe" ]; then echo "refusing to push: the checkout sets $unsafe" >&2; exit 3; fi; ` +
     `${safeGit()} -C ${dir} push --no-verify https://github.com/${spec.owner}/${spec.repo}.git ${ref}:${ref}`
   );
