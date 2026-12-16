@@ -179,7 +179,8 @@ export function messagingRequester(options: StreamOptions): Requester {
   const fromMesh = data.mesh_kind !== undefined;
   const fromA2A = Object.keys(data).some((k) => k.startsWith("a2a_"));
   const overseerTask = fromMesh && data.mesh_kind === "task" && Boolean(data.mesh_task_id) && (data.mesh_from ?? "").endsWith("/overseer");
-  if ((fromMesh || fromA2A || options.userId.startsWith("room:") || options.userId === "a2a") && !overseerTask) {
+  const sharedId = options.userId === "a2a" || options.userId === "agentcore" || options.userId.startsWith("room:");
+  if ((fromMesh || fromA2A || sharedId) && !overseerTask) {
     return { kind: "peer", id: data.mesh_from || data.a2a_caller_id || options.userId };
   }
   if (overseerTask) {

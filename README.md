@@ -990,8 +990,8 @@ asking before she works in one (`agent/auth/repo-access.ts`):
 - **A room task**, a mesh task from the room's overseer (`mesh_from` ends in
   `/overseer`), skips the check: room authorization already decided who may
   assign Ada work.
-- **Another agent**, through any other mesh message or task, or A2A, is a
-  peer: Ada refuses it repository work and never hands it a sign-in link,
+- **Another agent**, through any other mesh message or task, A2A, or a runtime
+  that sends every caller under one shared id (`agentcore`), is a peer: Ada refuses it repository work and never hands it a sign-in link,
   since a shared agent identity could borrow one person's access.
 
 A person is keyed by the messaging `userId`, or in the web app by the platform
@@ -1039,10 +1039,11 @@ can't bind a hostile one; GitHub enforces the boundary:
 
 - **A room task** gets a token only for a repository whose default branch has
   an active ruleset, with no bypass for Ada's app, that requires a pull request
-  with at least one approval and dismisses or re-requires approval after a new
-  push (`defaultBranchRequiresPullRequest` in `agent/auth/github-app.ts`, read
-  with the app's own token). The app can't approve its own pull request, so
-  even a token taken from the sandbox can't land code unreviewed. Ada checks this in her own process before any token
+  with at least one approval of its most recent push
+  (`defaultBranchRequiresPullRequest` in `agent/auth/github-app.ts`, read with
+  the app's own token). The last pusher can't approve their own push, so even a
+  token taken from the sandbox can't land code unreviewed, including by
+  pushing to someone else's pull request and approving it. Ada checks this in her own process before any token
   reaches the sandbox, in the tools and before the runner clones a room task's
   repository, and refuses otherwise. A ruleset she can't read doesn't count.
 - **A person's** pushes rely on their repository's own protection. A token
@@ -1102,8 +1103,9 @@ drops that table and deletes that secret (`purgeLegacyGitHubCredentials` in
    change them. GitHub has no API for this step.
 4. **Protect the default branch of every repository room tasks work in.** Ada
    refuses a room task on a repository until its default branch has an active
-   ruleset that requires a reviewed pull request and has no bypass for Ada's
-   app ("What a token can reach" explains why). In the repository on GitHub:
+   ruleset that requires an approved pull request, including approval of its
+   most recent push, and has no bypass for Ada's app ("What a token can reach"
+   explains why). In the repository on GitHub:
    1. Open **Settings**, then **Rules** > **Rulesets** in the sidebar.
    2. Click **New ruleset** > **New branch ruleset**.
    3. Name it, for example `Protect default branch`, and set **Enforcement
@@ -1115,8 +1117,9 @@ drops that table and deletes that secret (`purgeLegacyGitHubCredentials` in
    6. Under **Branch rules**, check **Require a pull request before merging**,
       and under it:
       - set **Required approvals** to 1 or more;
-      - check **Dismiss stale pull request approvals when new commits are
-        pushed**, or **Require approval of the most recent reviewable push**.
+      - check **Require approval of the most recent reviewable push**. (Only
+        dismissing stale approvals isn't enough: the app could push to someone
+        else's pull request and then approve it itself.)
       Keep **Restrict deletions** and **Block force pushes** checked.
    7. Click **Create**.
 

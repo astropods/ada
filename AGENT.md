@@ -117,7 +117,7 @@ container and nobody connects a personal account.
   the sandbox can be read by another process there, so Ada gives a room task a
   token only for a repository whose default branch has an active ruleset with
   no bypass for Ada's app, requiring a pull request with at least one approval
-  that a new push dismisses or must re-earn. She checks
+  of its most recent push. She checks
   this on GitHub before any token reaches the sandbox, and refuses the task
   otherwise. A person's chat isn't held to this: their pushes stay within the
   one repository they passed the push check for. See README, "What a token can

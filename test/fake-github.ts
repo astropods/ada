@@ -54,7 +54,7 @@ export function installedRoutes(repos: () => string[]) {
     "GET /users/ada-acme%5Bbot%5D": { body: { id: 9001, login: "ada-acme[bot]" } },
     "GET /repos/acme/widgets": { body: { full_name: "acme/widgets", default_branch: "main" } },
     "GET /repos/acme/widgets/rules/branches/main": {
-      body: [{ type: "pull_request", ruleset_id: 7, parameters: { required_approving_review_count: 1, dismiss_stale_reviews_on_push: true } }],
+      body: [{ type: "pull_request", ruleset_id: 7, parameters: { required_approving_review_count: 1, require_last_push_approval: true } }],
     },
     "GET /repos/acme/widgets/rulesets/7": { body: { enforcement: "active", current_user_can_bypass: "never" } },
   };

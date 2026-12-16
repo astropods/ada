@@ -901,7 +901,7 @@ test("the guidance tells the model to work on a new branch, and a room task on a
 
 /* A room task gets a token only for a repository whose default branch GitHub itself protects. */
 
-const REVIEWED = { required_approving_review_count: 1, dismiss_stale_reviews_on_push: true };
+const REVIEWED = { required_approving_review_count: 1, require_last_push_approval: true };
 const protectedBy = (
   ...rulesets: Array<{ id: number; bypass?: string; enforcement?: string; status?: number; parameters?: Record<string, unknown> }>
 ) => ({
@@ -924,10 +924,14 @@ test("a default branch counts as protected only with an active pull-request rule
     ["a ruleset Ada can't read", protectedBy({ id: 1, status: 404 }), false],
     ["a ruleset only being evaluated", protectedBy({ id: 1, enforcement: "evaluate" }), false],
     ["one Ada may bypass when merging, so it could merge its own pull request", protectedBy({ id: 1, bypass: "pull_requests_only" }), false],
-    ["no approval required, so Ada could merge its own pull request", protectedBy({ id: 1, parameters: { required_approving_review_count: 0, dismiss_stale_reviews_on_push: true } }), false],
+    ["no approval required, so Ada could merge its own pull request", protectedBy({ id: 1, parameters: { required_approving_review_count: 0, require_last_push_approval: true } }), false],
     ["an approval a later push doesn't invalidate", protectedBy({ id: 1, parameters: { required_approving_review_count: 1 } }), false],
-    ["a reviewed ruleset Ada can never bypass, dismissing stale approvals", protectedBy({ id: 1 }), true],
-    ["a reviewed ruleset requiring approval of the last push", protectedBy({ id: 1, parameters: { required_approving_review_count: 2, require_last_push_approval: true } }), true],
+    [
+      "stale approvals dismissed on push but not last-push approval: Ada could push to someone's pull request, then approve it herself",
+      protectedBy({ id: 1, parameters: { required_approving_review_count: 1, dismiss_stale_reviews_on_push: true } }),
+      false,
+    ],
+    ["a ruleset Ada can never bypass, requiring approval of the most recent push", protectedBy({ id: 1 }), true],
     ["one bypassable and one not, since GitHub enforces both", protectedBy({ id: 1, bypass: "always" }, { id: 2, bypass: "never" }), true],
   ];
   for (const [name, routes, expected] of cases) {
@@ -1004,6 +1008,7 @@ test("only the overseer's mesh task is a room task; any other agent is a peer, n
     ["a mesh message", ctx({ mesh_kind: "message", mesh_from: "acct/dep-2", mesh_scope: "default" }, "room:default")],
     ["an A2A call", ctx({ a2a_task_id: "x", a2a_caller_id: "dep-3" }, "a2a")],
     ["a shared room: identity", ctx({}, "room:r")],
+    ["the AgentCore runtime's single shared caller", { conversationId: "c", userId: "agentcore" }],
   ];
   for (const [name, options] of peers) {
     expect(messagingRequester(options as never).kind, name).toBe("peer");
@@ -1071,6 +1076,28 @@ test("a tool whose binding lost to another refuses, after the check, without usi
     );
     expect(execs, "nothing is cloned").toHaveLength(0);
     expect(getSessionEnv("sess_lost_binding").repo).toEqual({ owner: "acme", repo: "gadgets" });
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("a call that didn't claim the binding still defers to the stored one", async () => {
+  const { app } = appWithPeople(true, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  try {
+    setSessionEnv("sess_not_claimer", {
+      ...getSessionEnv("sess_not_claimer"),
+      requester: ALICE,
+      repo: widgets,
+      bindRepo: async () => ({ owner: "acme", repo: "gadgets" }),
+    });
+    const { sandbox, execs } = recordingSandbox();
+    const checkout = checkoutRepo("sess_not_claimer").run as unknown as (ctx: unknown) => Promise<unknown>;
+    await expect(
+      checkout({ data: { repo: "acme/widgets" }, log: { info() {} }, harness: { sandbox } }),
+      "a superseded turn's in-memory claim says widgets, but the store already holds gadgets",
+    ).rejects.toThrow("This conversation works on acme/gadgets");
+    expect(execs).toHaveLength(0);
   } finally {
     setGitHubApp(null);
   }

@@ -66,7 +66,8 @@ async function authorizedRepo(
     if (!bound) setSessionEnv(instanceId, { ...getSessionEnv(instanceId), repo: undefined });
     throw err;
   }
-  if (!bound) {
+  {
+    // Every call, not only the one that claimed: the stored binding is the authority.
     const effective = (await env.bindRepo?.(spec)) ?? spec;
     if (!same(effective, spec)) {
       setSessionEnv(instanceId, { ...getSessionEnv(instanceId), repo: effective });
