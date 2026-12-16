@@ -115,12 +115,16 @@ container and nobody connects a personal account.
   never handles a credential that reaches another.
 - **Room tasks need a protected default branch** — a token handed to git in
   the sandbox can be read by another process there, so Ada gives a room task a
-  token only for a repository whose default branch has an active ruleset that
-  requires a pull request and doesn't list Ada's app as a bypass. She checks
+  token only for a repository whose default branch has an active ruleset with
+  no bypass for Ada's app, requiring a pull request with at least one approval
+  that a new push dismisses or must re-earn. She checks
   this on GitHub before any token reaches the sandbox, and refuses the task
   otherwise. A person's chat isn't held to this: their pushes stay within the
   one repository they passed the push check for. See README, "What a token can
   reach", and "Set it up" for the ruleset.
+- **Other agents** — a mesh message or task from anyone but a room's
+  overseer, or an A2A call, can't send Ada to a repository and never gets a
+  sign-in link. Room tasks come from the overseer.
 - **Not installed** — `work on` or `checkout_repo` on a repository the app
   doesn't cover fails with who can install the app on it, and where.
 

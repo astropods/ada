@@ -19,6 +19,7 @@ export async function signInMessage(requester: Requester | undefined): Promise<s
   if (!github) return "GitHub isn't set up on this agent yet, so there's nothing to sign in to.";
   if (!requester) return "I can't tell who's asking, so I can't make a sign-in link.";
   if (requester.kind === "room") return "A room task doesn't need a GitHub sign-in.";
+  if (requester.kind === "peer") return "Agents don't sign in to GitHub through me. A person signs in in their own chat with me.";
   try {
     const user = await github.sdk.users.get(requester.key);
     if (user) return `You're signed in to GitHub as ${user.login}. ${WHY}`;

@@ -66,7 +66,17 @@ async function authorizedRepo(
     if (!bound) setSessionEnv(instanceId, { ...getSessionEnv(instanceId), repo: undefined });
     throw err;
   }
-  if (!bound) await env.bindRepo?.(spec);
+  if (!bound) {
+    const effective = (await env.bindRepo?.(spec)) ?? spec;
+    if (!same(effective, spec)) {
+      setSessionEnv(instanceId, { ...getSessionEnv(instanceId), repo: effective });
+      throw new Error(
+        env.requester?.kind === "room"
+          ? `This room task is bound to ${effective.owner}/${effective.repo}, so I won't work on ${spec.owner}/${spec.repo} in it.`
+          : `This conversation works on ${effective.owner}/${effective.repo}. Start a new one to work on ${spec.owner}/${spec.repo}.`,
+      );
+    }
+  }
   return { github, spec, token, login: access.login };
 }
 

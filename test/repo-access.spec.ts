@@ -6,12 +6,13 @@ import { ACCESS_TTL_MS, DENIED_TTL_MS, createRepoAccess, type Requester } from "
 import { getSessionEnv, setCheckoutDir, setSessionEnv } from "../agent/agents/session-env.ts";
 import { checkoutRepo, openPullRequest, pushBranch } from "../agent/agents/tools.ts";
 import { githubPromptGuidance } from "../agent/github-guidance.ts";
+import { signInMessage } from "../agent/auth/sign-in.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cloneCommand, pushCommand, safeGit } from "../agent/session/repo.ts";
-import { bindRepo, boundRepo, parseWorkOn } from "../agent/session/work-on.ts";
+import { bindRepo, boundRepo, parseWorkOn, recordBinding } from "../agent/session/work-on.ts";
 import type { AguiEvent } from "../agent/types/agui.ts";
 import { AdaMessagingAdapter, messagingRequester } from "../agent/messaging/adapter.ts";
 import { SessionRegistry } from "../agent/session/registry.ts";
@@ -287,21 +288,18 @@ const meshTask = {
   platformData: {
     mesh_kind: "task",
     mesh_task_id: "t_1",
+    mesh_from: "acct/overseer",
     mesh_scope: "research",
     mesh_data: '[{"room_task_id":"rt_1","inputs":[]}]',
     mesh_metadata: '{"on_behalf_of":{"kind":"user","id":"user-1"}}',
   },
 };
 
-test("a room task over the mesh binds and runs a repository without a person check", async () => {
+test("a room task over the mesh runs without a person check", async () => {
   const { app, checked } = appWithPeople(false, {});
   setGitHubApp(app);
   try {
-    const store = new InMemoryStore();
-    const bind = await chat("work on acme/widgets", { userId: "room:research", platformContext: meshTask as never }, store);
-    expect(bind.reply).toContain("now working on `acme/widgets`");
-
-    const { turns } = await chat("fix it", { userId: "room:research", platformContext: meshTask as never }, store);
+    const { turns } = await chat("fix it", { userId: "room:research", platformContext: meshTask as never });
     expect(turns[0]?.requester, "the turn carries the room task and who it is for").toEqual(ROOM);
     expect(checked.every((c) => c.requester?.kind === "room"), "no person was looked up").toBe(true);
   } finally {
@@ -756,7 +754,10 @@ test("an unbound room task is bound to the first repository it checks out, and h
       ...getSessionEnv("sess_room_first"),
       requester: ROOM,
       repo: undefined,
-      bindRepo: async (spec) => void recorded.push(spec),
+      bindRepo: async (spec) => {
+        recorded.push(spec);
+        return spec;
+      },
     });
     const checkout = checkoutRepo("sess_room_first").run as unknown as (ctx: unknown) => Promise<unknown>;
     await checkout({ data: { repo: "acme/widgets" }, log: { info() {} }, harness: { sandbox: recordingSandbox().sandbox } });
@@ -790,7 +791,15 @@ const gadgetsPush = {
 
 function freshSession(id: string, requester: Requester) {
   const recorded: unknown[] = [];
-  setSessionEnv(id, { ...getSessionEnv(id), requester, repo: undefined, bindRepo: async (spec) => void recorded.push(spec) });
+  setSessionEnv(id, {
+    ...getSessionEnv(id),
+    requester,
+    repo: undefined,
+    bindRepo: async (spec) => {
+      recorded.push(spec);
+      return spec;
+    },
+  });
   return recorded;
 }
 
@@ -892,8 +901,13 @@ test("the guidance tells the model to work on a new branch, and a room task on a
 
 /* A room task gets a token only for a repository whose default branch GitHub itself protects. */
 
-const protectedBy = (...rulesets: Array<{ id: number; bypass?: string; enforcement?: string; status?: number }>) => ({
-  "GET /repos/acme/widgets/rules/branches/main": { body: rulesets.map((r) => ({ type: "pull_request", ruleset_id: r.id })) },
+const REVIEWED = { required_approving_review_count: 1, dismiss_stale_reviews_on_push: true };
+const protectedBy = (
+  ...rulesets: Array<{ id: number; bypass?: string; enforcement?: string; status?: number; parameters?: Record<string, unknown> }>
+) => ({
+  "GET /repos/acme/widgets/rules/branches/main": {
+    body: rulesets.map((r) => ({ type: "pull_request", ruleset_id: r.id, parameters: r.parameters ?? REVIEWED })),
+  },
   ...Object.fromEntries(
     rulesets.map((r) => [
       `GET /repos/acme/widgets/rulesets/${r.id}`,
@@ -909,8 +923,11 @@ test("a default branch counts as protected only with an active pull-request rule
     ["a ruleset Ada is exempt from", protectedBy({ id: 1, bypass: "exempt" }), false],
     ["a ruleset Ada can't read", protectedBy({ id: 1, status: 404 }), false],
     ["a ruleset only being evaluated", protectedBy({ id: 1, enforcement: "evaluate" }), false],
-    ["a ruleset Ada can't bypass", protectedBy({ id: 1, bypass: "never" }), true],
-    ["one Ada may bypass only by merging a pull request", protectedBy({ id: 1, bypass: "pull_requests_only" }), true],
+    ["one Ada may bypass when merging, so it could merge its own pull request", protectedBy({ id: 1, bypass: "pull_requests_only" }), false],
+    ["no approval required, so Ada could merge its own pull request", protectedBy({ id: 1, parameters: { required_approving_review_count: 0, dismiss_stale_reviews_on_push: true } }), false],
+    ["an approval a later push doesn't invalidate", protectedBy({ id: 1, parameters: { required_approving_review_count: 1 } }), false],
+    ["a reviewed ruleset Ada can never bypass, dismissing stale approvals", protectedBy({ id: 1 }), true],
+    ["a reviewed ruleset requiring approval of the last push", protectedBy({ id: 1, parameters: { required_approving_review_count: 2, require_last_push_approval: true } }), true],
     ["one bypassable and one not, since GitHub enforces both", protectedBy({ id: 1, bypass: "always" }, { id: 2, bypass: "never" }), true],
   ];
   for (const [name, routes, expected] of cases) {
@@ -970,6 +987,90 @@ test("a person's turn isn't held to the room rule: their own repository's protec
     freshSession("sess_person_unprotected", ALICE);
     const checkout = checkoutRepo("sess_person_unprotected").run as unknown as (ctx: unknown) => Promise<unknown>;
     await checkout({ data: { repo: "acme/widgets" }, log: { info() {} }, harness: { sandbox: recordingSandbox().sandbox } });
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+/* Only a human is a person; only the overseer's task is a room task; every other agent is a peer. */
+
+const ctx = (platformData: Record<string, string>, userId = "U-x") =>
+  ({ conversationId: "c", userId, platformContext: { eventKind: "EVENT_KIND_DM", platformData } }) as never;
+
+test("only the overseer's mesh task is a room task; any other agent is a peer, never a person", () => {
+  expect(messagingRequester(ctx({ mesh_kind: "task", mesh_task_id: "t", mesh_from: "acct/overseer" }, "room:r")).kind).toBe("room");
+  const peers: Array<[string, unknown]> = [
+    ["a task from another agent in the scope", ctx({ mesh_kind: "task", mesh_task_id: "t", mesh_from: "acct/dep-2" }, "room:r")],
+    ["a mesh message", ctx({ mesh_kind: "message", mesh_from: "acct/dep-2", mesh_scope: "default" }, "room:default")],
+    ["an A2A call", ctx({ a2a_task_id: "x", a2a_caller_id: "dep-3" }, "a2a")],
+    ["a shared room: identity", ctx({}, "room:r")],
+  ];
+  for (const [name, options] of peers) {
+    expect(messagingRequester(options as never).kind, name).toBe("peer");
+  }
+  expect(messagingRequester(ctx({ mesh_scope: "research" }, "U-alice")).kind, "a room-bound web chat is still a person").toBe("person");
+});
+
+test("a peer agent is refused repository work and is never handed a sign-in link", async () => {
+  const { app } = appWithPeople(true, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  try {
+    const peer: Requester = { kind: "peer", id: "acct/dep-2" };
+    const verdict = await app.checkAccess(peer, widgets);
+    expect(verdict.ok).toBe(false);
+    if (!verdict.ok) expect(verdict.message).toContain("Another agent can't send me");
+    const reply = await signInMessage(peer);
+    expect(reply, "a link for a shared agent identity would let every agent borrow one person's access").not.toContain("oauth/authorize");
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("a room task's text is never a command, so 'work on X' can't pre-bind it", async () => {
+  const { app } = appWithPeople(true, {});
+  setGitHubApp(app);
+  try {
+    const { turns, store } = await chat("work on acme/gadgets", { userId: "room:x", platformContext: meshTaskFor("acme/widgets") as never });
+    expect(await boundRepo(store, "thread-access"), "the room's repository, not the one the text names").toEqual(widgets);
+    expect(turns[0]?.prompt, "the text runs as the task").toBe("work on acme/gadgets");
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("an anonymous browser's sign-in key can't collide with a chat user's or an agent's", async () => {
+  const src = await (await import("node:fs/promises")).readFile("agent/app.ts", "utf8");
+  expect(src).toContain("const key = id.userId ? id.userKey : `browser:${id.userKey}`;");
+});
+
+test("a conversation's binding is recorded once: a second, different repository never overwrites it", async () => {
+  const store = new InMemoryStore();
+  const results = await Promise.all([
+    recordBinding(store, "c-race", widgets),
+    recordBinding(store, "c-race", { owner: "acme", repo: "gadgets" }),
+  ]);
+  expect(results[0], "the first one wins").toEqual(widgets);
+  expect(results[1], "the second learns the binding in effect").toEqual(widgets);
+  expect(await boundRepo(store, "c-race")).toEqual(widgets);
+});
+
+test("a tool whose binding lost to another refuses, after the check, without using its token", async () => {
+  const { app } = appWithPeople(true, { "U-alice": { login: "alice", token: "ghu_alice" } });
+  setGitHubApp(app);
+  try {
+    setSessionEnv("sess_lost_binding", {
+      ...getSessionEnv("sess_lost_binding"),
+      requester: ALICE,
+      repo: undefined,
+      bindRepo: async () => ({ owner: "acme", repo: "gadgets" }),
+    });
+    const { sandbox, execs } = recordingSandbox();
+    const checkout = checkoutRepo("sess_lost_binding").run as unknown as (ctx: unknown) => Promise<unknown>;
+    await expect(checkout({ data: { repo: "acme/widgets" }, log: { info() {} }, harness: { sandbox } })).rejects.toThrow(
+      "This conversation works on acme/gadgets",
+    );
+    expect(execs, "nothing is cloned").toHaveLength(0);
+    expect(getSessionEnv("sess_lost_binding").repo).toEqual({ owner: "acme", repo: "gadgets" });
   } finally {
     setGitHubApp(null);
   }

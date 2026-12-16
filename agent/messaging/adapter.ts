@@ -170,12 +170,19 @@ function isPrivate(options: StreamOptions): boolean {
 }
 
 /**
- * Who sent this message. A room task comes over the mesh adapter, which alone
- * sets `mesh_task_id`; a room-bound web chat carries only `mesh_scope`.
+ * Who sent this message. A room task is a mesh task from the room's overseer;
+ * any other mesh or A2A sender is another agent. A room-bound web chat carries
+ * only `mesh_scope`, so it stays a person.
  */
 export function messagingRequester(options: StreamOptions): Requester {
   const data = options.platformContext?.platformData ?? {};
-  if (data.mesh_task_id && data.mesh_kind === "task") {
+  const fromMesh = data.mesh_kind !== undefined;
+  const fromA2A = Object.keys(data).some((k) => k.startsWith("a2a_"));
+  const overseerTask = fromMesh && data.mesh_kind === "task" && Boolean(data.mesh_task_id) && (data.mesh_from ?? "").endsWith("/overseer");
+  if ((fromMesh || fromA2A || options.userId.startsWith("room:") || options.userId === "a2a") && !overseerTask) {
+    return { kind: "peer", id: data.mesh_from || data.a2a_caller_id || options.userId };
+  }
+  if (overseerTask) {
     const requester: Requester = { kind: "room" };
     try {
       for (const part of JSON.parse(data.mesh_data ?? "[]") as Array<{ room_task_id?: string }>) {
@@ -490,7 +497,9 @@ export class AdaMessagingAdapter implements AgentAdapter {
       return;
     }
 
-    const directive = parseDirective(prompt);
+    const sender = messagingRequester(options);
+    // A room task's text is its title and description, never a command.
+    const directive = sender.kind === "room" ? null : parseDirective(prompt);
     if (directive?.kind === "work" && directive.rest) {
       const binding = await this.bind(directive, options);
       if (!binding.ok) {

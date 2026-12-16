@@ -32,8 +32,28 @@ export async function boundRepo(store: Store, conversationId: string): Promise<R
   return ((await store.kvGet(REPO_NS, conversationId)) as RepoSpec | null) ?? undefined;
 }
 
-export async function recordBinding(store: Store, conversationId: string, spec: RepoSpec): Promise<void> {
-  await store.kvPut(REPO_NS, conversationId, spec);
+const sameRepo = (a: RepoSpec, b: RepoSpec) => `${a.owner}/${a.repo}`.toLowerCase() === `${b.owner}/${b.repo}`.toLowerCase();
+
+const pending = new Map<string, Promise<unknown>>();
+
+/**
+ * Binds the conversation to `spec` unless it's already bound to another
+ * repository, and returns the binding in effect. Calls for one conversation
+ * run one at a time, so two can't both find it unbound.
+ */
+export function recordBinding(store: Store, conversationId: string, spec: RepoSpec): Promise<RepoSpec> {
+  const run = (pending.get(conversationId) ?? Promise.resolve()).then(async () => {
+    const existing = await boundRepo(store, conversationId);
+    if (existing) return existing;
+    await store.kvPut(REPO_NS, conversationId, spec);
+    return spec;
+  });
+  const tail = run.catch(() => undefined);
+  pending.set(conversationId, tail);
+  void tail.then(() => {
+    if (pending.get(conversationId) === tail) pending.delete(conversationId);
+  });
+  return run;
 }
 
 export async function unbindRepo(store: Store, conversationId: string): Promise<void> {
@@ -64,7 +84,7 @@ export async function bindRepo(opts: {
   const { store, conversationId, spec } = opts;
   if (!spec) return { ok: false, message: WORK_ON_USAGE };
   const existing = await boundRepo(store, conversationId);
-  if (existing && (existing.owner !== spec.owner || existing.repo !== spec.repo)) {
+  if (existing && !sameRepo(existing, spec)) {
     return {
       ok: false,
       message:
@@ -79,7 +99,13 @@ export async function bindRepo(opts: {
   }
   const refusal = await repoRefusal(spec);
   if (refusal) return { ok: false, message: refusal };
-  await recordBinding(store, conversationId, spec);
+  const effective = await recordBinding(store, conversationId, spec);
+  if (!sameRepo(effective, spec)) {
+    return {
+      ok: false,
+      message: `This thread is already working on \`${effective.owner}/${effective.repo}\`. One repo per thread. Start a **new** thread to work on \`${spec.owner}/${spec.repo}\`.`,
+    };
+  }
   return {
     ok: true,
     spec,

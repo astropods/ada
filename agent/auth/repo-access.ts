@@ -28,6 +28,8 @@ export type Requester =
       /** Whether a reply reaches this person only, so a sign-in link may go in it. */
       private: boolean;
     }
+  /** Another agent over the mesh or A2A: never a person, and never sent to a repository. */
+  | { kind: "peer"; id: string }
   | {
       kind: "room";
       roomTaskId?: string;
@@ -81,6 +83,9 @@ export function createRepoAccess(deps: RepoAccessDeps): RepoAccess {
 
   async function check(requester: Requester | undefined, spec: RepoSpec): Promise<AccessVerdict> {
     if (requester?.kind === "room") return { ok: true };
+    if (requester?.kind === "peer") {
+      return { ok: false, message: `Another agent can't send me to work in ${spec.owner}/${spec.repo}. A person or a room task can.` };
+    }
     const name = `${spec.owner}/${spec.repo}`;
     if (!requester) return { ok: false, message: `I can't tell who asked, so I won't work on ${name}.` };
 

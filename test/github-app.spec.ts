@@ -200,15 +200,25 @@ async function chat(text: string, extra: Partial<StreamOptions> = {}) {
   return { reply: chunks.join(""), turns, store };
 }
 
-const roomTask = {
-  platformContext: { platformData: { mesh_kind: "task", mesh_task_id: "t_1", mesh_data: "[]", mesh_metadata: "{}" } },
-} as unknown as Partial<StreamOptions>;
+const roomTaskFor = (repository: string) =>
+  ({
+    platformContext: {
+      platformData: {
+        mesh_kind: "task",
+        mesh_task_id: "t_1",
+        mesh_from: "acct/overseer",
+        mesh_data: "[]",
+        mesh_metadata: JSON.stringify({ repository }),
+      },
+    },
+  }) as unknown as Partial<StreamOptions>;
 
-test("work on a repository the app isn't installed on tells an authorized requester how to install it, and binds nothing", async () => {
+
+test("a room task naming a repository the app isn't installed on is told how to install it, and binds nothing", async () => {
   const { app } = appWith(installedRoutes(() => ["acme/widgets"]));
   setGitHubApp(app);
   try {
-    const { reply, turns, store } = await chat("work on acme/secret", roomTask);
+    const { reply, turns, store } = await chat("fix it", roomTaskFor("acme/secret"));
     expect(reply).toContain("isn't installed on acme/secret");
     expect(reply).toContain("https://github.com/apps/ada-acme/installations/new");
     expect(turns).toHaveLength(0);

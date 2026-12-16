@@ -240,7 +240,9 @@ function browserRequester(id: Identity): Requester {
   const who = id.userId
     ? `Astropods user ${id.userId}${id.email ? ` (${id.email})` : ""}`
     : `anonymous browser ${id.userKey}`;
-  return { kind: "person", key: id.userKey, label: `${who} in Ada's web app at ${resolveBaseUrl()}`, private: true };
+  // An anonymous browser's key is its own unsigned cookie, so it never matches a chat user's or an agent's.
+  const key = id.userId ? id.userKey : `browser:${id.userKey}`;
+  return { kind: "person", key, label: `${who} in Ada's web app at ${resolveBaseUrl()}`, private: true };
 }
 
 /** Admin gate: an admin email, or no admin list configured. */
@@ -858,7 +860,9 @@ app.get("/api/github/repos", async (c) => {
   const id = await resolveIdentity(c);
   if (!id.allowed) return c.text("forbidden", 403);
   const github = getGitHubApp();
-  return c.json(await repoListFor(github, await githubStatus(github), { admin: mayAdminister(id), userKey: id.userKey }));
+  const viewer = browserRequester(id);
+  const userKey = viewer.kind === "person" ? viewer.key : "";
+  return c.json(await repoListFor(github, await githubStatus(github), { admin: mayAdminister(id), userKey }));
 });
 
 /**

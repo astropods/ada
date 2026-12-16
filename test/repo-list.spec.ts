@@ -48,6 +48,9 @@ test("a person who isn't signed in is told to sign in, and no repository is name
 test("the repository list route applies these rules for the caller", async () => {
   const src = await (await import("node:fs/promises")).readFile("agent/app.ts", "utf8");
   expect(src, "the route must not list the whole installation to every authorized user").toMatch(
-    /repoListFor\(github, await githubStatus\(github\), \{ admin: mayAdminister\(id\), userKey: id\.userKey \}\)/,
+    /repoListFor\(github, await githubStatus\(github\), \{ admin: mayAdminister\(id\), userKey \}\)/,
+  );
+  expect(src, "and looks the person up under the same key their sign-in is kept under").toMatch(
+    /const viewer = browserRequester\(id\);\s*const userKey = viewer\.kind === "person" \? viewer\.key : "";/,
   );
 });

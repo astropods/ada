@@ -40,6 +40,13 @@ const WEB_URL = "https://github.com";
 const REPO_LIST_TTL_MS = 60_000;
 const PROTECTION_TTL_MS = 5 * 60_000;
 const PROTECTION_RECHECK_MS = 30_000;
+
+/** The parameters of a `pull_request` rule, as `GET /repos/{o}/{r}/rules/branches/{branch}` returns them. */
+interface PullRequestRule {
+  required_approving_review_count?: number;
+  require_last_push_approval?: boolean;
+  dismiss_stale_reviews_on_push?: boolean;
+}
 const MAX_REPO_PAGES = 10;
 
 export interface GitHubAppConfig {
@@ -176,7 +183,7 @@ export interface AdaGitHubApp {
   /** Opens a pull request as the app. */
   createPullRequest(spec: RepoSpec, pr: PullRequestInput): Promise<{ number: number; url: string }>;
   defaultBranch(spec: RepoSpec): Promise<string>;
-  /** Whether the default branch requires a pull request Ada's app can't bypass (an active, readable ruleset). */
+  /** Whether the default branch requires a reviewed pull request Ada's app can never bypass (an active, readable ruleset). */
   defaultBranchRequiresPullRequest(spec: RepoSpec): Promise<boolean>;
 }
 
@@ -431,10 +438,12 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
   const protection = new Map<string, { at: number; ok: boolean }>();
 
   /**
-   * Whether `spec`'s default branch has an active ruleset requiring a pull
-   * request that Ada's app can't bypass, so even a token taken from the
-   * sandbox can't push to it. GitHub enforces every ruleset that applies, so
-   * one is enough; a ruleset Ada can't read doesn't count.
+   * Whether `spec`'s default branch has an active ruleset that Ada's app can
+   * never bypass, requiring a pull request with at least one approval that a
+   * later push invalidates. The app can't approve its own pull request, so a
+   * token taken from the sandbox can't land code there unreviewed. GitHub
+   * enforces every ruleset that applies, so one is enough; a ruleset Ada can't
+   * read doesn't count.
    */
   async function defaultBranchRequiresPullRequest(spec: RepoSpec): Promise<boolean> {
     const key = `${spec.owner}/${spec.repo}`.toLowerCase();
@@ -442,16 +451,20 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
     if (hit && now() - hit.at < (hit.ok ? PROTECTION_TTL_MS : PROTECTION_RECHECK_MS)) return hit.ok;
     const token = await tokenFor(spec);
     const branch = (await ghGet<{ default_branch: string }>(repoPath(spec), token)).default_branch;
-    const rules = await ghGet<Array<{ type?: string; ruleset_id?: number }>>(
+    const rules = await ghGet<Array<{ type?: string; ruleset_id?: number; parameters?: PullRequestRule }>>(
       `${repoPath(spec)}/rules/branches/${branch.split("/").map(encodeURIComponent).join("/")}`,
       token,
     );
-    const rulesets = [...new Set(rules.filter((r) => r.type === "pull_request" && r.ruleset_id != null).map((r) => r.ruleset_id))];
+    const reviewed = (p?: PullRequestRule) =>
+      (p?.required_approving_review_count ?? 0) >= 1 && (p?.require_last_push_approval === true || p?.dismiss_stale_reviews_on_push === true);
+    const rulesets = [
+      ...new Set(rules.filter((r) => r.type === "pull_request" && r.ruleset_id != null && reviewed(r.parameters)).map((r) => r.ruleset_id)),
+    ];
     let ok = false;
     for (const id of rulesets) {
       try {
         const rs = await ghGet<{ enforcement?: string; current_user_can_bypass?: string }>(`${repoPath(spec)}/rulesets/${id}`, token);
-        if (rs.enforcement === "active" && (rs.current_user_can_bypass === "never" || rs.current_user_can_bypass === "pull_requests_only")) {
+        if (rs.enforcement === "active" && rs.current_user_can_bypass === "never") {
           ok = true;
           break;
         }
@@ -542,7 +555,8 @@ export function githubConfigError(): string | null {
 /** Why a room task can't get a token for `spec` until its default branch is protected. */
 export function roomProtectionRefusal(spec: RepoSpec): string {
   return (
-    `A room task works only in a repository whose default branch requires a pull request, and ${spec.owner}/${spec.repo}'s doesn't, as far as I can confirm. ` +
-    "An admin adds a ruleset on the default branch that requires a pull request, without Ada's app on its bypass list."
+    `A room task works only in a repository whose default branch requires a reviewed pull request, and ${spec.owner}/${spec.repo}'s doesn't, as far as I can confirm. ` +
+    "An admin adds an active ruleset on the default branch that requires a pull request with at least one approval, dismisses " +
+    "or re-requires approval after new commits, and has no bypass for Ada's app."
   );
 }
