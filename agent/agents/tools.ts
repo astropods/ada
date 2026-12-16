@@ -17,7 +17,7 @@ import { defineTool } from "@flue/runtime";
 import * as v from "valibot";
 import { cloneCommand, parseRepoSpec, pushCommand } from "../session/repo.ts";
 import { getCheckoutDir, getSessionEnv, setCheckoutDir, setSessionEnv } from "./session-env.ts";
-import { getGitHubApp, SETUP_PATH, type AdaGitHubApp } from "../auth/github-app.ts";
+import { getGitHubApp, roomProtectionRefusal, SETUP_PATH, type AdaGitHubApp } from "../auth/github-app.ts";
 import { attribution, withAttribution, type AccessVerdict, type Requester } from "../auth/repo-access.ts";
 import { signInMessage } from "../auth/sign-in.ts";
 import type { RepoSpec } from "../session/repo.ts";
@@ -59,6 +59,9 @@ async function authorizedRepo(
     access = await github.checkAccess(env.requester, spec);
     if (!access.ok) throw new Error(access.message);
     token = await github.tokenFor(spec);
+    if (env.requester?.kind === "room" && !(await github.defaultBranchRequiresPullRequest(spec))) {
+      throw new Error(roomProtectionRefusal(spec));
+    }
   } catch (err) {
     if (!bound) setSessionEnv(instanceId, { ...getSessionEnv(instanceId), repo: undefined });
     throw err;

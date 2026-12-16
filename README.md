@@ -1028,18 +1028,34 @@ to that one repository (`tokenFor` mints it with `repositories`), so anything
 that reads it reaches only a repository the requester was allowed to work in.
 Public repositories stay readable with plain `git` and `gh`.
 
+A token handed to a git command in the sandbox can still be read by another
+process the model started there, since both run as the same user (for
+example through `/proc/<pid>/environ`). So the rules below guide the model but
+can't bind a hostile one; GitHub enforces the boundary:
+
+- **A room task** gets a token only for a repository whose default branch has
+  an active ruleset requiring a pull request that Ada's app can't bypass
+  (`defaultBranchRequiresPullRequest` in `agent/auth/github-app.ts`, read with
+  the app's own token). Ada checks this in her own process before any token
+  reaches the sandbox, in the tools and before the runner clones a room task's
+  repository, and refuses otherwise. A ruleset she can't read doesn't count.
+- **A person's** pushes rely on their repository's own protection. A token
+  taken from the sandbox reaches only the one repository they passed the push
+  check for, so it can't exceed their own rights there.
+
 - The git that carries the token ignores the checkout's hooks and the
   sandbox's own git config, and takes credentials only from `gh` (`safeGit` in
   `agent/session/repo.ts`).
 - `push_branch` never pushes the repository's default branch (looked up on
-  GitHub), so every change to it goes through a pull request. A room task,
-  which no person was checked for, pushes only branches named `ada/<topic>`,
-  so it can't advance a release branch or anyone else's. A push is never
-  forced: the refspec has no `+`, so git refuses anything but a fast-forward.
+  GitHub), and a room task pushes only branches named `ada/<topic>`. A push
+  is never forced: the refspec has no `+`, so git refuses anything but a
+  fast-forward. These steer the model; the ruleset above is what holds.
 - `push_branch` refuses a checkout whose repository config (`.git/config`,
   `config.worktree`, or a file either includes) sets `url.*`, `include.*`,
   `credential.*`, `http.*` or a hook path, or turns on
-  `extensions.worktreeConfig`, since a `-c` flag can't override those.
+  `extensions.worktreeConfig`, since a `-c` flag can't override those. This is
+  defense in depth: a concurrent process could change the config between the
+  check and the push.
 - **One repository per conversation, for everyone.** A conversation is bound
   to a repository by `work on`, by its room (a room task's `repository`
   metadata: the creating observer's, or that of the observer that started the
@@ -1078,6 +1094,26 @@ drops that table and deletes that secret (`purgeLegacyGitHubCredentials` in
    Ada should work on. The setup page links to the install screen, and
    **Settings** in the web app lists the covered repositories with a link to
    change them. GitHub has no API for this step.
+4. **Protect the default branch of every repository room tasks work in.** Ada
+   refuses a room task on a repository until its default branch has an active
+   ruleset that requires a pull request, with Ada's app not on its bypass list
+   ("What a token can reach" explains why). In the repository on GitHub:
+   1. Open **Settings**, then **Rules** > **Rulesets** in the sidebar.
+   2. Click **New ruleset** > **New branch ruleset**.
+   3. Name it, for example `Protect default branch`, and set **Enforcement
+      status** to **Active**.
+   4. Leave **Bypass list** empty. If you add anyone, don't add Ada's app,
+      unless you choose **For pull requests only**.
+   5. Under **Target branches**, click **Add target** > **Include default
+      branch**.
+   6. Under **Branch rules**, check **Require a pull request before merging**.
+      Keep **Restrict deletions** and **Block force pushes** checked.
+   7. Click **Create**.
+
+   An organization ruleset that targets the repository's default branch works
+   too. Rulesets on a private repository need a paid plan (GitHub Pro, Team,
+   or Enterprise). A change takes effect within 30 seconds, since Ada rechecks
+   a refusal that often.
 
 `GITHUB_APP_STORE_KEY` encrypts the SDK's state (a created app's private key,
 the installation) in `/data/github-app/secrets.json` on the agent's disk. With

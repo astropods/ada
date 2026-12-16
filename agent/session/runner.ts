@@ -46,7 +46,7 @@ import {
   type UploadInput,
 } from "./uploads.ts";
 import { resolveModel, sandboxEnv } from "../config/model.ts";
-import { getGitHubApp, type TurnGitHub } from "../auth/github-app.ts";
+import { getGitHubApp, type TurnGitHub, roomProtectionRefusal } from "../auth/github-app.ts";
 import { RepoAccessDeniedError, type Requester } from "../auth/repo-access.ts";
 import { recordBinding } from "./work-on.ts";
 import { runLimiter } from "../concurrency.ts";
@@ -359,6 +359,9 @@ export class SessionRunner {
     if (githubApp && opts.repo) {
       const access = await githubApp.checkAccess(opts.requester, opts.repo);
       if (!access.ok) throw new RepoAccessDeniedError(access.message);
+      if (opts.requester?.kind === "room" && !(await githubApp.defaultBranchRequiresPullRequest(opts.repo))) {
+        throw new RepoAccessDeniedError(roomProtectionRefusal(opts.repo));
+      }
     }
     const github: TurnGitHub = githubApp ? await githubApp.forTurn(opts.repo) : {};
     const githubToken = github.token;

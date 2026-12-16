@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { SignInRequiredError, type GitHubAppUsers } from "@astropods/github-appsdk";
 import type { StreamHooks, StreamOptions } from "@astropods/adapter-core";
-import { setGitHubApp, type AdaGitHubApp } from "../agent/auth/github-app.ts";
+import { createAdaGitHubApp, setGitHubApp, type AdaGitHubApp } from "../agent/auth/github-app.ts";
 import { ACCESS_TTL_MS, DENIED_TTL_MS, createRepoAccess, type Requester } from "../agent/auth/repo-access.ts";
 import { getSessionEnv, setCheckoutDir, setSessionEnv } from "../agent/agents/session-env.ts";
 import { checkoutRepo, openPullRequest, pushBranch } from "../agent/agents/tools.ts";
@@ -888,4 +888,89 @@ test("the guidance tells the model to work on a new branch, and a room task on a
   const guidance = githubPromptGuidance({ configured: true, connected: true });
   expect(guidance).toContain("never the default branch");
   expect(guidance).toContain("`ada/<topic>`");
+});
+
+/* A room task gets a token only for a repository whose default branch GitHub itself protects. */
+
+const protectedBy = (...rulesets: Array<{ id: number; bypass?: string; enforcement?: string; status?: number }>) => ({
+  "GET /repos/acme/widgets/rules/branches/main": { body: rulesets.map((r) => ({ type: "pull_request", ruleset_id: r.id })) },
+  ...Object.fromEntries(
+    rulesets.map((r) => [
+      `GET /repos/acme/widgets/rulesets/${r.id}`,
+      r.status ? { status: r.status, body: { message: "Not Found" } } : { body: { enforcement: r.enforcement ?? "active", current_user_can_bypass: r.bypass ?? "never" } },
+    ]),
+  ),
+});
+
+test("a default branch counts as protected only with an active pull-request ruleset Ada can't bypass", async () => {
+  const cases: Array<[string, Record<string, Reply>, boolean]> = [
+    ["no ruleset", { "GET /repos/acme/widgets/rules/branches/main": { body: [] } }, false],
+    ["a ruleset Ada can bypass", protectedBy({ id: 1, bypass: "always" }), false],
+    ["a ruleset Ada is exempt from", protectedBy({ id: 1, bypass: "exempt" }), false],
+    ["a ruleset Ada can't read", protectedBy({ id: 1, status: 404 }), false],
+    ["a ruleset only being evaluated", protectedBy({ id: 1, enforcement: "evaluate" }), false],
+    ["a ruleset Ada can't bypass", protectedBy({ id: 1, bypass: "never" }), true],
+    ["one Ada may bypass only by merging a pull request", protectedBy({ id: 1, bypass: "pull_requests_only" }), true],
+    ["one bypassable and one not, since GitHub enforces both", protectedBy({ id: 1, bypass: "always" }, { id: 2, bypass: "never" }), true],
+  ];
+  for (const [name, routes, expected] of cases) {
+    const { app } = appWith({ ...installedRoutes(() => ["acme/widgets"]), ...routes });
+    expect(await app.defaultBranchRequiresPullRequest(widgets), name).toBe(expected);
+  }
+});
+
+test("the protection answer is cached, briefly when it's a refusal", async () => {
+  let clock = 0;
+  const { impl, calls } = fakeGitHub({ ...installedRoutes(() => ["acme/widgets"]), ...protectedBy({ id: 1, bypass: "always" }) });
+  const app = createAdaGitHubApp(config, { authorize: () => true, fetch: impl, now: () => clock });
+  const ruleReads = () => calls.filter((c) => c.path.endsWith("/rules/branches/main")).length;
+  await app.defaultBranchRequiresPullRequest(widgets);
+  await app.defaultBranchRequiresPullRequest(widgets);
+  expect(ruleReads()).toBe(1);
+  clock += 31_000;
+  await app.defaultBranchRequiresPullRequest(widgets);
+  expect(ruleReads(), "a refusal is checked again soon, so a newly added ruleset takes effect").toBe(2);
+});
+
+test("a room task gets no token for a repository whose default branch isn't protected, and isn't bound to it", async () => {
+  const { app } = appWithPeople(true, {}, { "GET /repos/acme/widgets/rules/branches/main": { body: [] } });
+  setGitHubApp(app);
+  try {
+    const recorded = freshSession("sess_room_unprotected", ROOM);
+    const { sandbox, execs } = recordingSandbox();
+    const checkout = checkoutRepo("sess_room_unprotected").run as unknown as (ctx: unknown) => Promise<unknown>;
+    await expect(checkout({ data: { repo: "acme/widgets" }, log: { info() {} }, harness: { sandbox } })).rejects.toThrow(
+      "requires a pull request",
+    );
+    expect(execs, "no git command, so no token ever reaches the sandbox").toHaveLength(0);
+    expect(recorded).toHaveLength(0);
+    expect(getSessionEnv("sess_room_unprotected").repo, "the claim is released").toBeUndefined();
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("the runner refuses a room task's bound repository before cloning when its default branch isn't protected", async () => {
+  const { app } = appWithPeople(true, {}, { "GET /repos/acme/widgets/rules/branches/main": { body: [] } });
+  setGitHubApp(app);
+  try {
+    const runner = new SessionRunner(new SessionRegistry(), new InMemoryStore(), new InMemoryResultStore());
+    await expect(runner.continueSession("sess_room_runner_unprotected", { prompt: "fix", userKey: "room:x", requester: ROOM, repo: widgets })).rejects.toThrow(
+      "requires a pull request",
+    );
+  } finally {
+    setGitHubApp(null);
+  }
+});
+
+test("a person's turn isn't held to the room rule: their own repository's protection is theirs to set", async () => {
+  const { app } = appWithPeople(true, { "U-alice": { login: "alice", token: "ghu_alice" } }, { "GET /repos/acme/widgets/rules/branches/main": { body: [] } });
+  setGitHubApp(app);
+  try {
+    freshSession("sess_person_unprotected", ALICE);
+    const checkout = checkoutRepo("sess_person_unprotected").run as unknown as (ctx: unknown) => Promise<unknown>;
+    await checkout({ data: { repo: "acme/widgets" }, log: { info() {} }, harness: { sandbox: recordingSandbox().sandbox } });
+  } finally {
+    setGitHubApp(null);
+  }
 });

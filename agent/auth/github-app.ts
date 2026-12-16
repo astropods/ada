@@ -38,6 +38,8 @@ export const APP_PERMISSIONS: Record<string, Permission> = {
 const API_URL = "https://api.github.com";
 const WEB_URL = "https://github.com";
 const REPO_LIST_TTL_MS = 60_000;
+const PROTECTION_TTL_MS = 5 * 60_000;
+const PROTECTION_RECHECK_MS = 30_000;
 const MAX_REPO_PAGES = 10;
 
 export interface GitHubAppConfig {
@@ -174,6 +176,8 @@ export interface AdaGitHubApp {
   /** Opens a pull request as the app. */
   createPullRequest(spec: RepoSpec, pr: PullRequestInput): Promise<{ number: number; url: string }>;
   defaultBranch(spec: RepoSpec): Promise<string>;
+  /** Whether the default branch requires a pull request Ada's app can't bypass (an active, readable ruleset). */
+  defaultBranchRequiresPullRequest(spec: RepoSpec): Promise<boolean>;
 }
 
 export interface PullRequestInput {
@@ -424,6 +428,41 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
     return (await ghGet<{ default_branch: string }>(repoPath(spec), await tokenFor(spec))).default_branch;
   }
 
+  const protection = new Map<string, { at: number; ok: boolean }>();
+
+  /**
+   * Whether `spec`'s default branch has an active ruleset requiring a pull
+   * request that Ada's app can't bypass, so even a token taken from the
+   * sandbox can't push to it. GitHub enforces every ruleset that applies, so
+   * one is enough; a ruleset Ada can't read doesn't count.
+   */
+  async function defaultBranchRequiresPullRequest(spec: RepoSpec): Promise<boolean> {
+    const key = `${spec.owner}/${spec.repo}`.toLowerCase();
+    const hit = protection.get(key);
+    if (hit && now() - hit.at < (hit.ok ? PROTECTION_TTL_MS : PROTECTION_RECHECK_MS)) return hit.ok;
+    const token = await tokenFor(spec);
+    const branch = (await ghGet<{ default_branch: string }>(repoPath(spec), token)).default_branch;
+    const rules = await ghGet<Array<{ type?: string; ruleset_id?: number }>>(
+      `${repoPath(spec)}/rules/branches/${branch.split("/").map(encodeURIComponent).join("/")}`,
+      token,
+    );
+    const rulesets = [...new Set(rules.filter((r) => r.type === "pull_request" && r.ruleset_id != null).map((r) => r.ruleset_id))];
+    let ok = false;
+    for (const id of rulesets) {
+      try {
+        const rs = await ghGet<{ enforcement?: string; current_user_can_bypass?: string }>(`${repoPath(spec)}/rulesets/${id}`, token);
+        if (rs.enforcement === "active" && (rs.current_user_can_bypass === "never" || rs.current_user_can_bypass === "pull_requests_only")) {
+          ok = true;
+          break;
+        }
+      } catch {
+        // Unreadable: it can't confirm the protection.
+      }
+    }
+    protection.set(key, { at: now(), ok });
+    return ok;
+  }
+
   async function createPullRequest(spec: RepoSpec, pr: PullRequestInput): Promise<{ number: number; url: string }> {
     const token = await tokenFor(spec);
     const path = repoPath(spec);
@@ -452,6 +491,7 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
     chatSignInHint,
     createPullRequest,
     defaultBranch,
+    defaultBranchRequiresPullRequest,
   };
 }
 
@@ -497,4 +537,12 @@ export function githubConfigured(): boolean {
 /** Why GitHub is off when its env is set but incomplete. */
 export function githubConfigError(): string | null {
   return configError;
+}
+
+/** Why a room task can't get a token for `spec` until its default branch is protected. */
+export function roomProtectionRefusal(spec: RepoSpec): string {
+  return (
+    `A room task works only in a repository whose default branch requires a pull request, and ${spec.owner}/${spec.repo}'s doesn't, as far as I can confirm. ` +
+    "An admin adds a ruleset on the default branch that requires a pull request, without Ada's app on its bypass list."
+  );
 }
