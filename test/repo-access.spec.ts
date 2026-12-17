@@ -902,7 +902,7 @@ test("the guidance tells the model to work on a new branch, and a room task on a
 
 /* A room task gets a token only for a repository whose default branch GitHub itself protects. */
 
-const REVIEWED = { required_approving_review_count: 1, require_last_push_approval: true };
+const REVIEWED = { required_approving_review_count: 2, require_last_push_approval: true };
 const protectedBy = (
   ...rulesets: Array<{ id: number; bypass?: string; enforcement?: string; status?: number; parameters?: Record<string, unknown> }>
 ) => ({
@@ -926,13 +926,18 @@ test("a default branch counts as protected only with an active pull-request rule
     ["a ruleset only being evaluated", protectedBy({ id: 1, enforcement: "evaluate" }), false],
     ["one Ada may bypass when merging, so it could merge its own pull request", protectedBy({ id: 1, bypass: "pull_requests_only" }), false],
     ["no approval required, so Ada could merge its own pull request", protectedBy({ id: 1, parameters: { required_approving_review_count: 0, require_last_push_approval: true } }), false],
-    ["an approval a later push doesn't invalidate", protectedBy({ id: 1, parameters: { required_approving_review_count: 1 } }), false],
+    ["an approval a later push doesn't invalidate", protectedBy({ id: 1, parameters: { required_approving_review_count: 2 } }), false],
     [
-      "stale approvals dismissed on push but not last-push approval: Ada could push to someone's pull request, then approve it herself",
-      protectedBy({ id: 1, parameters: { required_approving_review_count: 1, dismiss_stale_reviews_on_push: true } }),
+      "one approval of the last push: a stolen token could approve an attacker's pull request as the app and merge it",
+      protectedBy({ id: 1, parameters: { required_approving_review_count: 1, require_last_push_approval: true } }),
       false,
     ],
-    ["a ruleset Ada can never bypass, requiring approval of the most recent push", protectedBy({ id: 1 }), true],
+    [
+      "stale approvals dismissed on push but not last-push approval: Ada could push to someone's pull request, then approve it herself",
+      protectedBy({ id: 1, parameters: { required_approving_review_count: 2, dismiss_stale_reviews_on_push: true } }),
+      false,
+    ],
+    ["two approvals including the most recent push, which Ada can never bypass", protectedBy({ id: 1 }), true],
     ["one bypassable and one not, since GitHub enforces both", protectedBy({ id: 1, bypass: "always" }, { id: 2, bypass: "never" }), true],
   ];
   for (const [name, routes, expected] of cases) {

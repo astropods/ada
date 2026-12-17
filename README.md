@@ -1043,16 +1043,19 @@ can't bind a hostile one; GitHub enforces the boundary:
 
 - **A room task** gets a token only for a repository whose default branch has
   an active ruleset, with no bypass for Ada's app, that requires a pull request
-  with at least one approval of its most recent push
+  with at least two approvals, including approval of its most recent push
   (`defaultBranchRequiresPullRequest` in `agent/auth/github-app.ts`, read with
-  the app's own token). The last pusher can't approve their own push, so even a
-  token taken from the sandbox can't land code unreviewed, including by
-  pushing to someone else's pull request and approving it. Ada checks this in her own process before any token
+  the app's own token). A token taken from the sandbox can add at most one
+  approval, as the app, and GitHub counts only approvals from people with
+  write access who didn't author the pull request, so at least one person
+  reviews every change, even an attacker's pull request the app approved. Ada checks this in her own process before any token
   reaches the sandbox, in the tools and before the runner clones a room task's
   repository, and refuses otherwise. A ruleset she can't read doesn't count.
 - **A person's** pushes rely on their repository's own protection. A token
   taken from the sandbox reaches only the one repository they passed the push
-  check for, so it can't exceed their own rights there.
+  check for, but it carries the app's pull-request rights there, so a person
+  could have the bot approve their own pull request. Where that matters,
+  require two approvals on the default branch, as for room tasks.
 
 - The git that carries the token ignores the checkout's hooks and the
   sandbox's own git config, and takes credentials only from `gh` (`safeGit` in
@@ -1107,20 +1110,22 @@ drops that table and deletes that secret (`purgeLegacyGitHubCredentials` in
    change them. GitHub has no API for this step.
 4. **Protect the default branch of every repository room tasks work in.** Ada
    refuses a room task on a repository until its default branch has an active
-   ruleset that requires an approved pull request, including approval of its
-   most recent push, and has no bypass for Ada's app ("What a token can reach"
-   explains why). In the repository on GitHub:
+   ruleset that requires two approvals on a pull request, including approval
+   of its most recent push, and has no bypass for Ada's app ("What a token
+   can reach" explains why). In the repository on GitHub:
    1. Open **Settings**, then **Rules** > **Rulesets** in the sidebar.
    2. Click **New ruleset** > **New branch ruleset**.
    3. Name it, for example `Protect default branch`, and set **Enforcement
       status** to **Active**.
-   4. Leave **Bypass list** without Ada's app, in any mode. A bypass "for pull
-      requests only" still lets the app merge its own pull request.
+   4. Never add Ada's app to **Bypass list**, in any mode: a bypass "for pull
+      requests only" still lets the app merge. A solo maintainer, who can't
+      collect two approvals, can add the **Repository admin** role (with
+      **Always**) and merge Ada's pull requests as an admin.
    5. Under **Target branches**, click **Add target** > **Include default
       branch**.
    6. Under **Branch rules**, check **Require a pull request before merging**,
       and under it:
-      - set **Required approvals** to 1 or more;
+      - set **Required approvals** to 2 or more;
       - check **Require approval of the most recent reviewable push**. (Only
         dismissing stale approvals isn't enough: the app could push to someone
         else's pull request and then approve it itself.)

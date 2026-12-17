@@ -438,10 +438,10 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
 
   /**
    * Whether `spec`'s default branch has an active ruleset that Ada's app can
-   * never bypass, requiring a pull request with at least one approval of its
-   * most recent push by someone other than the pusher. The app can't approve
-   * its own push, so a token taken from the sandbox can't land code there
-   * unreviewed, even by pushing to someone else's pull request. GitHub
+   * never bypass, requiring a pull request with at least two approvals,
+   * including one of its most recent push by someone other than the pusher.
+   * A token taken from the sandbox can add at most one approval, as the app,
+   * so at least one comes from a person with write access. GitHub
    * enforces every ruleset that applies, so one is enough; a ruleset Ada can't
    * read doesn't count.
    */
@@ -455,7 +455,7 @@ export function createAdaGitHubApp(config: GitHubAppConfig, deps: GitHubAppDeps)
       `${repoPath(spec)}/rules/branches/${branch.split("/").map(encodeURIComponent).join("/")}`,
       token,
     );
-    const reviewed = (p?: PullRequestRule) => (p?.required_approving_review_count ?? 0) >= 1 && p?.require_last_push_approval === true;
+    const reviewed = (p?: PullRequestRule) => (p?.required_approving_review_count ?? 0) >= 2 && p?.require_last_push_approval === true;
     const rulesets = [
       ...new Set(rules.filter((r) => r.type === "pull_request" && r.ruleset_id != null && reviewed(r.parameters)).map((r) => r.ruleset_id)),
     ];
@@ -555,7 +555,7 @@ export function githubConfigError(): string | null {
 export function roomProtectionRefusal(spec: RepoSpec): string {
   return (
     `A room task works only in a repository whose default branch requires a reviewed pull request, and ${spec.owner}/${spec.repo}'s doesn't, as far as I can confirm. ` +
-    "An admin adds an active ruleset on the default branch that requires a pull request with at least one approval and " +
+    "An admin adds an active ruleset on the default branch that requires a pull request with at least two approvals and " +
     "approval of the most recent reviewable push, with no bypass for Ada's app."
   );
 }
