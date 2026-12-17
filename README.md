@@ -987,9 +987,13 @@ asking before she works in one (`agent/auth/repo-access.ts`):
 - **Not signed in:** Ada replies with a sign-in link from the SDK. She sends it
   only where the person alone sees it (a DM, or the web app); in a channel she
   asks them to send `sign in github` in a DM.
-- **A room task**, a mesh task from the room's overseer (`mesh_from` ends in
-  `/overseer`), skips the check: room authorization already decided who may
-  assign Ada work.
+- **A room task**, a mesh task from her own account's overseer, skips the
+  check: room authorization already decided who may assign Ada work.
+  `mesh_from` must be exactly `<account>/overseer`, where `<account>` is the
+  account in `mesh_to`, her own address (`isOwnOverseer` in
+  `agent/messaging/adapter.ts`). The mesh gateway sets `mesh_from` to the
+  sender's authenticated address, names agents by deployment ID, and gives
+  the name `overseer` only to the account's overseer.
 - **Another agent**, through any other mesh message or task, A2A, or a runtime
   that sends every caller under one shared id (`agentcore`), is a peer: Ada refuses it repository work and never hands it a sign-in link,
   since a shared agent identity could borrow one person's access.

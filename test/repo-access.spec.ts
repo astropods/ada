@@ -289,6 +289,7 @@ const meshTask = {
     mesh_kind: "task",
     mesh_task_id: "t_1",
     mesh_from: "acct/overseer",
+    mesh_to: "acct/dep-1",
     mesh_scope: "research",
     mesh_data: '[{"room_task_id":"rt_1","inputs":[]}]',
     mesh_metadata: '{"on_behalf_of":{"kind":"user","id":"user-1"}}',
@@ -1002,8 +1003,14 @@ const ctx = (platformData: Record<string, string>, userId = "U-x") =>
   ({ conversationId: "c", userId, platformContext: { eventKind: "EVENT_KIND_DM", platformData } }) as never;
 
 test("only the overseer's mesh task is a room task; any other agent is a peer, never a person", () => {
-  expect(messagingRequester(ctx({ mesh_kind: "task", mesh_task_id: "t", mesh_from: "acct/overseer" }, "room:r")).kind).toBe("room");
+  const task = { mesh_kind: "task", mesh_task_id: "t", mesh_to: "acct/dep-1" };
+  expect(messagingRequester(ctx({ ...task, mesh_from: "acct/overseer" }, "room:r")).kind).toBe("room");
+  expect(messagingRequester(ctx({ ...task, mesh_from: "ACCT/overseer" }, "room:r")).kind, "addresses compare without case").toBe("room");
   const peers: Array<[string, unknown]> = [
+    ["another account's overseer", ctx({ ...task, mesh_from: "other/overseer" }, "room:r")],
+    ["a name that only ends in overseer", ctx({ ...task, mesh_from: "acct/not-overseer" }, "room:r")],
+    ["a longer address ending in /overseer", ctx({ ...task, mesh_from: "acct/x/overseer" }, "room:r")],
+    ["no recipient address to compare with", ctx({ mesh_kind: "task", mesh_task_id: "t", mesh_from: "acct/overseer" }, "room:r")],
     ["a task from another agent in the scope", ctx({ mesh_kind: "task", mesh_task_id: "t", mesh_from: "acct/dep-2" }, "room:r")],
     ["a mesh message", ctx({ mesh_kind: "message", mesh_from: "acct/dep-2", mesh_scope: "default" }, "room:default")],
     ["an A2A call", ctx({ a2a_task_id: "x", a2a_caller_id: "dep-3" }, "a2a")],

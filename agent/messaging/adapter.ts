@@ -169,6 +169,19 @@ function isPrivate(options: StreamOptions): boolean {
   return !ctx || ctx.eventKind === "EVENT_KIND_DM";
 }
 
+/** A mesh address, `<account>/<name>`, split; null for anything else. */
+function meshAddress(address: string | undefined): { account: string; name: string } | null {
+  const parts = (address ?? "").toLowerCase().split("/");
+  return parts.length === 2 && parts[0] && parts[1] ? { account: parts[0], name: parts[1] } : null;
+}
+
+/** Whether `from` is exactly the overseer of the account `to` (this agent's own address) belongs to. */
+function isOwnOverseer(from: string | undefined, to: string | undefined): boolean {
+  const sender = meshAddress(from);
+  const self = meshAddress(to);
+  return sender !== null && self !== null && sender.name === "overseer" && sender.account === self.account;
+}
+
 /**
  * Who sent this message. A room task is a mesh task from the room's overseer;
  * any other mesh or A2A sender is another agent. A room-bound web chat carries
@@ -178,7 +191,7 @@ export function messagingRequester(options: StreamOptions): Requester {
   const data = options.platformContext?.platformData ?? {};
   const fromMesh = data.mesh_kind !== undefined;
   const fromA2A = Object.keys(data).some((k) => k.startsWith("a2a_"));
-  const overseerTask = fromMesh && data.mesh_kind === "task" && Boolean(data.mesh_task_id) && (data.mesh_from ?? "").endsWith("/overseer");
+  const overseerTask = fromMesh && data.mesh_kind === "task" && Boolean(data.mesh_task_id) && isOwnOverseer(data.mesh_from, data.mesh_to);
   const sharedId = options.userId === "a2a" || options.userId === "agentcore" || options.userId.startsWith("room:");
   if ((fromMesh || fromA2A || sharedId) && !overseerTask) {
     return { kind: "peer", id: data.mesh_from || data.a2a_caller_id || options.userId };

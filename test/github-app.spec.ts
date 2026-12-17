@@ -207,6 +207,7 @@ const roomTaskFor = (repository: string) =>
         mesh_kind: "task",
         mesh_task_id: "t_1",
         mesh_from: "acct/overseer",
+        mesh_to: "acct/dep-1",
         mesh_data: "[]",
         mesh_metadata: JSON.stringify({ repository }),
       },
