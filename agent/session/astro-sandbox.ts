@@ -139,7 +139,7 @@ export interface AstroSandboxOptions {
   /** Instance id — one sandbox per conversation. */
   id: string;
   /**
-   * Layered onto every command; holds GH_TOKEN. Per request, never the
+   * Layered onto every command. Per request, never the
    * declaration's static `env`, so it lives only as long as the command.
    */
   env?: Record<string, string | undefined>;

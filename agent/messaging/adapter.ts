@@ -31,15 +31,17 @@
 import type { AgentAdapter, StreamHooks, StreamOptions } from "@astropods/adapter-core";
 import { EventType } from "../types/agui.ts";
 import { parseRepoSpec, type RepoSpec } from "../session/repo.ts";
+import { bindRepo, boundRepo, parseWorkOn } from "../session/work-on.ts";
 import type { SessionRunner } from "../session/runner.ts";
 import { checkUploadLimits } from "../session/uploads.ts";
 import type { Store } from "../store/store.ts";
-import { githubConfigured } from "../auth/app-config.ts";
-import { getServerSecret, buildConnectUrl, buildWatchUrl } from "../auth/connect.ts";
+import { getGitHubApp, githubConfigError, SETUP_PATH } from "../auth/github-app.ts";
+import { resolveBaseUrl } from "../auth/base-url.ts";
+import { getServerSecret, buildWatchUrl } from "../auth/connect.ts";
 import { readAttachments } from "./attachments.ts";
+import type { Requester } from "../auth/repo-access.ts";
+import { isSignInDirective, signInMessage } from "../auth/sign-in.ts";
 
-const HINT_NS = "gh_connect_hint"; // conversationId -> "1" once the connect hint has been shown
-const REPO_NS = "conv_repo"; // conversationId -> { owner, repo } bound to this thread
 const THREAD_CTX_NS = "conv_thread_ctx"; // conversationId -> {done} | {attempts}
 
 /**
@@ -78,13 +80,16 @@ const ADVERTISED_TOOLS = [
   { name: "grep", title: "Search contents", description: "Search file contents by pattern.", type: "function" },
   { name: "glob", title: "Find files", description: "Find files by path pattern.", type: "function" },
   { name: "checkout_repo", title: "Check out repo", description: "Clone a GitHub repository into the workspace.", type: "function" },
+  { name: "github_sign_in", title: "GitHub sign-in", description: "A GitHub sign-in link for the person asking.", type: "function" },
+  { name: "push_branch", title: "Push branch", description: "Push a branch as Ada's GitHub App.", type: "function" },
+  { name: "open_pull_request", title: "Open pull request", description: "Open a pull request as Ada's GitHub App.", type: "function" },
 ];
 
 type Directive =
   | { kind: "connect" }
   | { kind: "setup"; org?: string }
   | { kind: "whoami" }
-  | { kind: "work"; spec: RepoSpec | null };
+  | { kind: "work"; spec: RepoSpec | null; rest: string };
 
 /** Parse a whole-message directive, or null if the message isn't one. */
 function parseDirective(prompt: string): Directive | null {
@@ -95,13 +100,11 @@ function parseDirective(prompt: string): Directive | null {
   const t = prompt.replace(/^\s*(?:<@[^>]+>\s*)+/, "").trim();
   const lower = t.toLowerCase().replace(/^\//, "");
   if (lower === "whoami") return { kind: "whoami" };
-  if (lower === "connect-github" || lower === "connect github") return { kind: "connect" };
+  if (isSignInDirective(t)) return { kind: "connect" };
   const setup = t.match(/^\/?setup-github(?:\s+(\S+))?\s*$/i);
   if (setup) return { kind: "setup", org: setup[1] };
-  // `work on <repo>` or `/work <repo>` — bind this thread to a repo.
-  const work = t.match(/^\/?work(?:\s+on)?\s+(\S+)\s*$/i);
-  if (work) return { kind: "work", spec: parseRepoSpec(work[1]) };
-  if (/^\/?work(\s+on)?\s*$/i.test(t)) return { kind: "work", spec: null }; // usage
+  const work = parseWorkOn(t);
+  if (work) return { kind: "work", ...work };
   return null;
 }
 
@@ -158,14 +161,94 @@ function hasUsableTimestamp(m: ThreadMessageLike): boolean {
 type ThreadMessageLike = { timestamp?: { seconds?: string | number; nanos?: number } };
 
 /**
- * Whether the conversation is private: a Slack DM, or a non-platform web/
- * playground session (no platformContext, inherently 1:1). Connect links must
- * only be handed out here — in a shared channel anyone could click one within
- * its TTL and bind their own GitHub to this user's identity.
+ * Whether a reply reaches only the sender: a DM, or a session with no platform
+ * context (the playground), which is one to one.
  */
 function isPrivate(options: StreamOptions): boolean {
-  const ctx = options.platformContext as { eventKind?: string } | undefined;
+  const ctx = options.platformContext;
   return !ctx || ctx.eventKind === "EVENT_KIND_DM";
+}
+
+/** A mesh address, `<account>/<name>`, split; null for anything else. */
+function meshAddress(address: string | undefined): { account: string; name: string } | null {
+  const parts = (address ?? "").toLowerCase().split("/");
+  return parts.length === 2 && parts[0] && parts[1] ? { account: parts[0], name: parts[1] } : null;
+}
+
+/** Whether `from` is exactly the overseer of the account `to` (this agent's own address) belongs to. */
+function isOwnOverseer(from: string | undefined, to: string | undefined): boolean {
+  const sender = meshAddress(from);
+  const self = meshAddress(to);
+  return sender !== null && self !== null && sender.name === "overseer" && sender.account === self.account;
+}
+
+/**
+ * Who sent this message. A room task is a mesh task from the room's overseer;
+ * any other mesh or A2A sender is another agent. A room-bound web chat carries
+ * only `mesh_scope`, so it stays a person.
+ */
+export function messagingRequester(options: StreamOptions): Requester {
+  const data = options.platformContext?.platformData ?? {};
+  const fromMesh = data.mesh_kind !== undefined;
+  const fromA2A = Object.keys(data).some((k) => k.startsWith("a2a_"));
+  const overseerTask = fromMesh && data.mesh_kind === "task" && Boolean(data.mesh_task_id) && isOwnOverseer(data.mesh_from, data.mesh_to);
+  const sharedId = options.userId === "a2a" || options.userId === "agentcore" || options.userId.startsWith("room:");
+  if ((fromMesh || fromA2A || sharedId) && !overseerTask) {
+    return { kind: "peer", id: data.mesh_from || data.a2a_caller_id || options.userId };
+  }
+  if (overseerTask) {
+    const requester: Requester = { kind: "room" };
+    try {
+      for (const part of JSON.parse(data.mesh_data ?? "[]") as Array<{ room_task_id?: string }>) {
+        if (part?.room_task_id) requester.roomTaskId = part.room_task_id;
+      }
+      const meta = JSON.parse(data.mesh_metadata ?? "{}") as {
+        on_behalf_of?: { kind?: string; id?: string };
+        room_task_id?: string;
+        repository?: string;
+      };
+      const repository = meta.repository ? parseRepoSpec(meta.repository) : null;
+      if (repository) requester.repository = repository;
+      if (meta.on_behalf_of?.kind && meta.on_behalf_of.id) {
+        requester.onBehalfOf = { kind: meta.on_behalf_of.kind, id: meta.on_behalf_of.id };
+      }
+      requester.roomTaskId ??= meta.room_task_id;
+    } catch {
+      return requester;
+    }
+    return requester;
+  }
+  const ctx = options.platformContext;
+  const where = ctx?.userId
+    ? ` (chat user ${ctx.userId}${ctx.workspaceId ? ` in workspace ${ctx.workspaceId}` : ""})`
+    : "";
+  return {
+    kind: "person",
+    key: options.userId,
+    label: `Astropods user ${options.userId}${where}, chatting with Ada`,
+    private: isPrivate(options),
+  };
+}
+
+/** One line on the GitHub App's state, for `whoami` and `connect github`. */
+async function githubSummary(): Promise<string> {
+  const github = getGitHubApp();
+  if (!github) {
+    const why = githubConfigError();
+    return why ? `not set up (${why})` : "not set up on this agent";
+  }
+  try {
+    const s = await github.status();
+    if (!s.ready) {
+      return s.source === "none"
+        ? `no GitHub App yet, an admin creates it at ${s.setupUrl}`
+        : `the app isn't installed on ${s.owner} yet, an admin finishes setup at ${s.setupUrl}`;
+    }
+    const bot = s.slug ? `${s.slug}[bot]` : "the app";
+    return `working as ${bot} on ${s.owner}. To add a repository, an owner of ${s.owner} installs the app on it at ${s.installUrl}`;
+  } catch (err) {
+    return `couldn't reach GitHub (${(err as Error).message})`;
+  }
 }
 
 /** A status line from a narration message: its first sentence, bounded. */
@@ -197,7 +280,7 @@ export class AdaMessagingAdapter implements AgentAdapter {
   }
 
   private async boundRepo(conversationId: string): Promise<RepoSpec | undefined> {
-    return ((await this.store.kvGet(REPO_NS, conversationId)) as RepoSpec | null) ?? undefined;
+    return boundRepo(this.store, conversationId);
   }
 
   /** Handle a directive (whoami / connect / setup / work): validate, reply, no LLM run. */
@@ -212,13 +295,8 @@ export class AdaMessagingAdapter implements AgentAdapter {
     };
 
     if (directive.kind === "whoami") {
-      const rec = githubConfigured() ? await this.store.getGithubToken(options.userId) : null;
       const bound = await this.boundRepo(options.conversationId);
-      const gh = !githubConfigured()
-        ? "not set up on this agent"
-        : rec
-          ? `connected as ${rec.githubLogin ?? "your account"}`
-          : "not connected — send `connect github` to connect";
+      const gh = await githubSummary();
       reply(
         `Your messaging identity:\n` +
           `• userId: \`${options.userId}\`\n` +
@@ -230,57 +308,33 @@ export class AdaMessagingAdapter implements AgentAdapter {
 
     if (directive.kind === "setup") {
       reply(
-        `GitHub App setup moved to the web UI. Open the app and click "Set up GitHub App". ` +
-          `Chat can't run setup — it needs your signed-in web identity, which isn't available here.`,
+        `An admin sets up my GitHub App in the web app, at ${resolveBaseUrl()}${SETUP_PATH}. ` +
+          `Chat can't run setup, because it needs your signed-in web identity.`,
       );
       return;
     }
 
     if (directive.kind === "work") {
-      if (!directive.spec) {
-        reply(
-          "Tell me which repo to work on in this thread: `work on owner/repo`. " +
-            "One repo per thread — start a new thread for a different repo/task.",
-        );
-        return;
-      }
-      const spec = directive.spec;
-      const existing = await this.boundRepo(options.conversationId);
-      if (existing && (existing.owner !== spec.owner || existing.repo !== spec.repo)) {
-        reply(
-          `This thread is already working on \`${existing.owner}/${existing.repo}\`. ` +
-            `One repo per thread — start a **new** thread to work on \`${spec.owner}/${spec.repo}\`.`,
-        );
-        return;
-      }
-      // Record the binding; the runner clones it on the next turn (and reports
-      // a clone failure there, where it can be surfaced with the turn).
-      await this.store.kvPut(REPO_NS, options.conversationId, spec);
-      reply(
-        `This thread is now working on \`${spec.owner}/${spec.repo}\` — ` +
-          `ask me to read code, make changes, or open a PR.`,
-      );
+      reply((await this.bind(directive, options)).message);
       return;
     }
 
-    // connect — DM-only: the link binds to your identity, so a channel would leak it.
-    if (!isPrivate(options)) {
-      reply("Please DM me to connect GitHub — a link posted in a channel would be visible to everyone here.");
-      return;
-    }
-    if (!githubConfigured()) {
-      reply(
-        "GitHub isn't set up on this agent yet. An admin has to set up the GitHub App once — in the web app, " +
-          'open Settings → "Set up GitHub App" (it needs your signed-in web identity, so it can\'t be done from ' +
-          "chat). After that, send `connect github` here and I'll give you a link to connect your account.",
-      );
-      return;
-    }
-    const secret = await getServerSecret(this.store);
-    reply(
-      `Open this link to install me on the repositories you want me to work with — you pick the repos, and it ` +
-        `connects your GitHub in the same step (expires in 10 min):\n${buildConnectUrl(options.userId, secret)}`,
-    );
+    reply(await this.signInReply(options));
+  }
+
+  private bind(directive: Extract<Directive, { kind: "work" }>, options: StreamOptions) {
+    return bindRepo({
+      store: this.store,
+      conversationId: options.conversationId,
+      spec: directive.spec,
+      requester: messagingRequester(options),
+    });
+  }
+
+  /** The reply to `sign in github`: a sign-in link, sent only where the sender alone sees it. */
+  private async signInReply(options: StreamOptions): Promise<string> {
+    if (!getGitHubApp()) return `GitHub: ${await githubSummary()}.`;
+    return signInMessage(messagingRequester(options));
   }
 
   /**
@@ -293,8 +347,8 @@ export class AdaMessagingAdapter implements AgentAdapter {
    * mention itself is a pronoun. Without the thread, Ada has to ask what "this"
    * is, which is exactly the friction the mention was meant to avoid.
    *
-   * ONCE PER SETTLED TURN, recorded durably in the store like the connect hint
-   * and the repo binding. A Slack thread IS a Flue instance, so once a turn
+   * ONCE PER SETTLED TURN, recorded durably in the store like the repo
+   * binding. A Slack thread IS a Flue instance, so once a turn
    * carrying the block has finished, the conversation history already has it;
    * re-reading it every turn would resend the same messages and spend the budget
    * twice. The trade is that humans talking to each other in the thread BETWEEN
@@ -457,27 +511,49 @@ export class AdaMessagingAdapter implements AgentAdapter {
       return;
     }
 
-    const directive = parseDirective(prompt);
-    if (directive) {
+    const sender = messagingRequester(options);
+    // A room task's text is its title and description, never a command.
+    const directive = sender.kind === "room" ? null : parseDirective(prompt);
+    if (directive?.kind === "work" && directive.rest) {
+      const binding = await this.bind(directive, options);
+      if (!binding.ok) {
+        hooks.onChunk(binding.message);
+        hooks.onFinish();
+        return;
+      }
+    } else if (directive) {
       await this.runDirective(directive, hooks, options);
       return;
+    }
+
+    const requester = messagingRequester(options);
+    if (requester.kind === "room" && requester.repository) {
+      const binding = await bindRepo({
+        store: this.store,
+        conversationId: options.conversationId,
+        spec: requester.repository,
+        requester,
+      });
+      if (!binding.ok) {
+        hooks.onChunk(binding.message);
+        hooks.onFinish();
+        return;
+      }
+    }
+    const repo = await this.boundRepo(options.conversationId);
+    const github = getGitHubApp();
+    if (repo && github) {
+      const access = await github.checkAccess(requester, repo);
+      if (!access.ok) {
+        hooks.onChunk(access.message);
+        hooks.onFinish();
+        return;
+      }
     }
 
     // "Ada fix this" only means something if Ada can see what "this" is.
     const { prompt: contextualPrompt, injected: threadContextInjected } =
       await this.withThreadContext(prompt, options);
-
-    const repo = await this.boundRepo(options.conversationId);
-
-    // GitHub is available but this user hasn't connected: show a one-time hint.
-    let hintUrl: string | null = null;
-    if (
-      githubConfigured() &&
-      !(await this.store.getGithubToken(options.userId)) &&
-      !(await this.store.kvGet(HINT_NS, options.conversationId))
-    ) {
-      hintUrl = buildConnectUrl(options.userId, await getServerSecret(this.store));
-    }
 
     // The thread read is only spent once the turn it fed has actually settled;
     // awaited before `stream` returns so the next message in the thread sees it.
@@ -508,12 +584,6 @@ export class AdaMessagingAdapter implements AgentAdapter {
       if (message.trim()) reply = message;
       if (reply.trim()) hooks.onChunk(reply);
       commitThreadContext();
-      if (hintUrl) {
-        hooks.onChunk(
-          `\n\n---\n💡 Tip: install me on your GitHub repos so I can read, push, and open PRs — ${hintUrl}`,
-        );
-        void this.store.kvPut(HINT_NS, options.conversationId, "1");
-      }
       hooks.onFinish();
     };
     const fail = (err: Error) => {
@@ -555,6 +625,7 @@ export class AdaMessagingAdapter implements AgentAdapter {
           // the identity the run's trace is attributed to.
           userKey: options.userId,
           userId: options.userId,
+          requester,
           repo,
           meta: {
             kind: "slack",

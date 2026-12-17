@@ -46,8 +46,9 @@ import {
   type UploadInput,
 } from "./uploads.ts";
 import { resolveModel, sandboxEnv } from "../config/model.ts";
-import { githubConfigured } from "../auth/app-config.ts";
-import { getValidToken } from "../auth/github-app.ts";
+import { getGitHubApp, type TurnGitHub, roomProtectionRefusal } from "../auth/github-app.ts";
+import { RepoAccessDeniedError, type Requester } from "../auth/repo-access.ts";
+import { recordBinding } from "./work-on.ts";
 import { runLimiter } from "../concurrency.ts";
 import {
   addTurnUsage,
@@ -69,12 +70,16 @@ export interface TurnOpts {
   prompt: string;
   /** Files the user attached to this turn, unrouted. */
   uploads?: UploadInput[];
-  /** Key the GitHub token is stored under (resolved platform id, or bridge_uid). */
+  /** The caller: resolved platform id, or bridge_uid in local dev. Owns the session. */
   userKey: string;
   /** Resolved platform id for tracing (undefined in local dev → "anonymous"). */
   userId?: string;
+  /** Who asked: a person in chat, or a room task. */
+  requester: Requester;
   /** Repo this session is bound to; checked out before the turn runs. */
   repo?: RepoSpec;
+  /** Settles the turn before it runs, given the session id: answer with text instead of the model, or run on a repository. */
+  prepare?: (instanceId: string) => Promise<{ reply: string } | { repo: RepoSpec }>;
   /** Descriptive metadata for the conversation-review list. */
   meta?: SessionMeta;
   /**
@@ -304,6 +309,11 @@ export class SessionRunner {
    * render reads it synchronously — see agents/session-env.ts.
    */
   private async runTurn(instanceId: string, opts: TurnOpts, hooks?: TurnHooks): Promise<void> {
+    if (opts.prepare) {
+      const prepared = await this.prepareTurn(instanceId, opts.prepare, hooks);
+      if ("reply" in prepared) return;
+      opts = { ...opts, prepare: undefined, repo: prepared.repo };
+    }
     this.registry.setStatus(instanceId, "running");
 
     // BEFORE any of the work below, because this is what `failTurn` needs to
@@ -345,10 +355,17 @@ export class SessionRunner {
 
   private async runTurnInner(instanceId: string, opts: TurnOpts, hooks?: TurnHooks): Promise<void> {
     const cwd = await this.workspaceFor(instanceId);
-    const configured = githubConfigured();
-    const githubToken = configured
-      ? ((await getValidToken(this.store, opts.userKey)) ?? undefined)
-      : undefined;
+    const githubApp = getGitHubApp();
+    if (githubApp && opts.repo) {
+      const access = await githubApp.checkAccess(opts.requester, opts.repo);
+      if (!access.ok) throw new RepoAccessDeniedError(access.message);
+      if (opts.requester?.kind === "room" && !(await githubApp.defaultBranchRequiresPullRequest(opts.repo))) {
+        throw new RepoAccessDeniedError(roomProtectionRefusal(opts.repo));
+      }
+    }
+    const github: TurnGitHub = githubApp ? await githubApp.forTurn(opts.repo) : {};
+    const githubToken = github.token;
+    const gitIdentity = github.gitIdentity;
 
     // Clone the bound repo (if any) before the model sees the workspace, so the
     // checkout is simply "already there" rather than a first-turn tool call.
@@ -376,7 +393,7 @@ export class SessionRunner {
         );
       }
       const token = process.env.SANDBOX_TOKEN;
-      const env = sandboxEnv({ githubToken });
+      const env = sandboxEnv({ gitIdentity });
 
       // On first need only: a turn with no repo and no uploads never touches it.
       let driver: SandboxDriver | undefined;
@@ -438,11 +455,14 @@ export class SessionRunner {
       surface: this.registry.kind(instanceId) ?? "browser",
       cwd: sandboxCwd,
       remote,
-      sandboxEnv: sandboxEnv({ githubToken }),
-      githubConfigured: configured,
+      sandboxEnv: sandboxEnv({ gitIdentity }),
+      githubConfigured: githubApp != null,
       githubConnected: Boolean(githubToken),
+      githubApp: github.app,
       repo: opts.repo,
+      bindRepo: (spec) => recordBinding(this.store, instanceId, spec),
       userId: opts.userId,
+      requester: opts.requester,
     });
 
     // Hold a concurrency slot so N live threads don't run N agent loops and
@@ -518,6 +538,28 @@ export class SessionRunner {
     }
   }
 
+  /** Run `prepare`; when it answers with text, publish that as a complete run with no model call. */
+  private async prepareTurn(
+    instanceId: string,
+    prepare: NonNullable<TurnOpts["prepare"]>,
+    hooks?: TurnHooks,
+  ): Promise<{ reply: string } | { repo: RepoSpec }> {
+    const translator = this.sessions.get(instanceId)?.translator ?? new Translator({ includeRawEvent: false });
+    this.sessions.set(instanceId, { translator, hooks, usage: emptyUsage(), turns: 0, model: null, startedAt: Date.now() });
+    let prepared: { reply: string } | { repo: RepoSpec };
+    try {
+      prepared = await prepare(instanceId);
+    } catch (e) {
+      this.failTurn(instanceId, (e as Error).message);
+      throw e;
+    }
+    if ("reply" in prepared) {
+      for (const event of translator.replyRun(instanceId, prepared.reply)) this.emit(instanceId, event);
+      this.registry.setStatus(instanceId, "finished");
+    }
+    return prepared;
+  }
+
   /** Record an event and hand it to the live listener, as the failure path does. */
   private emit(instanceId: string, event: AguiEvent): void {
     this.registry.append(instanceId, event);
@@ -561,3 +603,4 @@ export class SessionRunner {
 }
 
 const WS_NS = "conv_workspace";
+

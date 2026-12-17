@@ -19,6 +19,8 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
+import { shellQuote } from "../agents/shell.ts";
+
 const exec = promisify(execFile);
 
 export interface RepoSpec {
@@ -46,7 +48,51 @@ export function parseRepoSpec(input: string): RepoSpec | null {
  * worth of memory to do work a tenth of a core cannot do in parallel anyway.
  */
 export function cloneCommand(spec: RepoSpec, dir: string): string {
-  return `git -c pack.threads=1 clone --depth=1 https://github.com/${spec.owner}/${spec.repo}.git ${dir}`;
+  return `${safeGit()} -c pack.threads=1 clone --depth=1 https://github.com/${spec.owner}/${spec.repo}.git ${dir}`;
+}
+
+/** Environment for a git command that carries the app's token: no user or system config, no prompts. */
+export const SAFE_GIT_ENV = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" } as const;
+
+/**
+ * Its options: no hooks, and credentials only from gh. The empty helper clears
+ * the list, which a repository's own `credential.helper` would otherwise lead.
+ */
+export const SAFE_GIT_ARGS = [
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "core.fsmonitor=false",
+  "-c", "credential.helper=",
+  "-c", "credential.helper=!gh auth git-credential",
+] as const;
+
+/** `git` with `SAFE_GIT_ENV` only, as a shell prefix, on a PATH a sandbox user can't write to. */
+function envGit(): string {
+  const env = Object.entries(SAFE_GIT_ENV).map(([k, v]) => `${k}=${v}`).join(" ");
+  return `env ${env} PATH=/usr/local/bin:/usr/bin:/bin git`;
+}
+
+/** `git` with those settings, as a shell prefix. */
+export function safeGit(): string {
+  return `${envGit()} ${SAFE_GIT_ARGS.map(shellQuote).join(" ")}`;
+}
+
+/**
+ * Keys in a checkout's own config (`.git/config`, `config.worktree`, or a file
+ * either includes) that can redirect a push or reach its credentials, which
+ * `-c` can't override: `url.*.insteadOf`, includes, helpers, proxies.
+ */
+const UNSAFE_REPO_CONFIG =
+  "^(url|include|includeif|credential|http|protocol)\\.|^core\\.(hookspath|sshcommand|askpass|fsmonitor|gitproxy)$|^extensions\\.worktreeconfig$";
+
+/** Push `branch` of the checkout in `dir` to the repository's own URL, refusing a checkout configured to divert it. */
+export function pushCommand(spec: RepoSpec, dir: string, branch: string): string {
+  const ref = `refs/heads/${branch}`;
+  // Every repository scope: user and system config are already off, and the -c flags would show up here.
+  return (
+    `unsafe=$(${envGit()} -C ${dir} config --name-only --get-regexp '${UNSAFE_REPO_CONFIG}'); ` +
+    `if [ -n "$unsafe" ]; then echo "refusing to push: the checkout sets $unsafe" >&2; exit 3; fi; ` +
+    `${safeGit()} -C ${dir} push --no-verify https://github.com/${spec.owner}/${spec.repo}.git ${ref}:${ref}`
+  );
 }
 
 export function repoDir(workspaceDir: string, spec: RepoSpec): string {
@@ -101,10 +147,9 @@ export async function ensureRepo(
   const dir = repoDir(workspaceDir, spec);
   return withCloneLock(dir, async () => {
     if (await isGitRepo(dir)) return { dir, cloned: false };
-    const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" } as NodeJS.ProcessEnv;
+    const env = { ...process.env, ...SAFE_GIT_ENV } as NodeJS.ProcessEnv;
     if (opts.githubToken) env.GH_TOKEN = opts.githubToken;
-    // Credential-helper auth (gh vends GH_TOKEN); token stays out of .git/config.
-    await exec("git", ["clone", "--depth=1", `https://github.com/${spec.owner}/${spec.repo}.git`, dir], {
+    await exec("git", [...SAFE_GIT_ARGS, "clone", "--depth=1", `https://github.com/${spec.owner}/${spec.repo}.git`, dir], {
       env,
       cwd: workspaceDir,
     });

@@ -142,6 +142,44 @@ const PG_HOST = process.env.ADA_TEST_POSTGRES_HOST;
 test.describe("against a real Postgres", () => {
   test.skip(!PG_HOST, "set ADA_TEST_POSTGRES_HOST to run (see the note at the top of this file)");
 
+  test("startup removes the per-person flow's plaintext GitHub credentials and keeps everything else", async () => {
+    const { PostgresStore } = await import("../agent/store/postgres.ts");
+    const env = {
+      POSTGRES_HOST: PG_HOST,
+      POSTGRES_PORT: process.env.ADA_TEST_POSTGRES_PORT ?? "5432",
+      POSTGRES_USER: process.env.ADA_TEST_POSTGRES_USER,
+      POSTGRES_PASSWORD: process.env.ADA_TEST_POSTGRES_PASSWORD,
+      POSTGRES_DB: process.env.ADA_TEST_POSTGRES_DB,
+    } as NodeJS.ProcessEnv;
+    const pg = (await import("pg")).default;
+    const db = new pg.Client({
+      host: env.POSTGRES_HOST,
+      port: Number(env.POSTGRES_PORT),
+      user: env.POSTGRES_USER,
+      password: env.POSTGRES_PASSWORD,
+      database: env.POSTGRES_DB,
+    });
+    await db.connect();
+    try {
+      await db.query("CREATE TABLE IF NOT EXISTS github_tokens (user_key text PRIMARY KEY, access_token text NOT NULL)");
+      await db.query("INSERT INTO github_tokens VALUES ('U1', 'ghu_leftover') ON CONFLICT DO NOTHING");
+      await db.query("CREATE TABLE IF NOT EXISTS kv (ns text NOT NULL, k text NOT NULL, v jsonb NOT NULL, PRIMARY KEY (ns, k))");
+      await db.query(`INSERT INTO kv VALUES ('github_app', 'config', '{"clientSecret":"old"}'), ('conv_repo', 'keep-me', '{"owner":"a","repo":"b"}') ON CONFLICT DO NOTHING`);
+
+      const store = new PostgresStore(env);
+      await store.init();
+
+      const table = await db.query("SELECT to_regclass('github_tokens') AS t");
+      expect(table.rows[0].t, "users' plaintext access and refresh tokens are gone").toBeNull();
+      const old = await db.query("SELECT count(*)::int AS n FROM kv WHERE ns = 'github_app'");
+      expect(old.rows[0].n, "the old app's client secret is gone").toBe(0);
+      expect(await store.kvGet("conv_repo", "keep-me"), "other state survives").toEqual({ owner: "a", repo: "b" });
+    } finally {
+      await db.query("DELETE FROM kv WHERE ns = 'conv_repo' AND k = 'keep-me'");
+      await db.end();
+    }
+  });
+
   test("a conversation survives a full restart", async () => {
     // Point the adapter at the test database.
     Object.assign(process.env, {

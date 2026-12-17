@@ -388,6 +388,20 @@ export class Translator {
    * RUN_ERROR pair. A bare terminal event for a run the client never saw start
    * is a harder thing for it to reason about than an empty run that failed.
    */
+  /** A whole run that answers with `text` and no model call: a directive's reply. */
+  replyRun(threadId: string, text: string): AguiEvent[] {
+    this.threadId ??= threadId;
+    const out: AguiEvent[] = [];
+    if (!this.runOpen) {
+      this.runOpen = true;
+      this.runId = this.nextRunId();
+      out.push({ type: EventType.RUN_STARTED, threadId: this.threadId, runId: this.runId });
+    }
+    this.currentMessageId = null;
+    out.push(...this.onTextDelta(text), ...this.onSettled("completed"));
+    return out;
+  }
+
   failRun(message: string, code = "failed"): AguiEvent[] {
     const out: AguiEvent[] = [];
     if (!this.runOpen) {

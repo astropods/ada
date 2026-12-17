@@ -12,7 +12,8 @@ capabilities:
   - "Re-emits AG-UI events over SSE with lossless reconnect (Last-Event-ID replay)"
   - "Serves an AG-UI-compatible frontend; external AG-UI clients (e.g. CopilotKit) can consume the stream"
   - "Also exposes Flue's native agent routes for @flue/sdk clients"
-  - "Connects each user's GitHub via per-user OAuth so git/gh act as them"
+  - "Works on GitHub as its own GitHub App, so commits and pull requests show as the app's bot"
+  - "Takes code.pr tasks on the agent mesh and opens the pull request"
   - "Accepts file attachments from Slack, web chat, and the AG-UI frontend — images are shown to the model directly, other files are staged at uploads/<name> for its own tools to read; oversized or too-many-file batches are refused with an explanation"
   - "Exports OTel traces/metrics via @flue/opentelemetry; content capture off by default"
 repository: github:astropods/ada
@@ -66,7 +67,7 @@ assistant text, tool-call cards with live arguments, tool results, and a final
 result — as AG-UI events. Keep replying to continue the same session: follow-up
 turns resume the prior context in the same workspace. The built-in UI shows a
 per-session token/cost readout, a session-history switcher, and a settings panel
-(GitHub status + connect/setup actions).
+(the GitHub App's status, its repositories, and a setup link for admins).
 
 External clients can drive the same pipeline over HTTP:
 
@@ -97,23 +98,35 @@ npx flue run agent/agents/ada.ts --message "…"        # one turn, terminal onl
 
 ## GitHub
 
-Ada can act on GitHub as the individual user it's talking to — no static token
-baked into the container.
+Ada works on GitHub as its own GitHub App, so no static token is baked into the
+container and nobody connects a personal account.
 
-- **Connect** — a user runs `connect github` in a DM (or clicks **Connect
-  GitHub** in the web UI); Ada replies with a link to authorize. Their token is
-  stored per-user and injected as `GH_TOKEN` into the sandbox env, so `git` and
-  `gh` inside the session act as them. A connected user's render also gains the
-  `checkout_repo` tool, which clones with that token server-side — the model
-  names `owner/repo` and never handles a credential.
-- **Set up** — an admin (whose verified email is listed in `ADMIN_EMAILS`) opens
-  the web UI and clicks **Set up GitHub App** to provision the App through
-  GitHub's App-Manifest flow. No manual App registration, no client id/secret to
-  copy. The App is provisioned **private** by default (single-tenant); set
-  `GITHUB_APP_PUBLIC=true` for multi-tenant so other users can install it on their
-  own repos and connect. (Setup is web-only: admin is verified by email, which chat doesn't carry.
-  If `ADMIN_EMAILS` is unset, any signed-in user can perform the *initial* setup;
-  provisioning then locks.)
+- **Set up** — set `GITHUB_APP_OWNER` to the organization the app is installed
+  on. Bring an existing app with `GITHUB_APP_CLIENT_ID` and
+  `GITHUB_APP_PRIVATE_KEY`, or set `GITHUB_APP_STORE_KEY` and have an admin
+  (whose verified email is in `ADMIN_EMAILS`) create one from the setup page at
+  `/github-app`. Then an owner of the organization installs the app on the
+  repositories Ada should work on.
+- **Work** — commits, pushes, pull requests and comments show as `<slug>[bot]`,
+  the app's bot. No turn's shell holds a GitHub token: Ada clones with
+  `checkout_repo`, pushes with `push_branch` and opens pull requests with
+  `open_pull_request`, each after checking who asked. Those tools hand git a
+  token scoped to that one repository, so the model names `owner/repo` and
+  never handles a credential that reaches another.
+- **Room tasks need a protected default branch** — a token handed to git in
+  the sandbox can be read by another process there, so Ada gives a room task a
+  token only for a repository whose default branch has an active ruleset with
+  no bypass for Ada's app, requiring a pull request with at least two
+  approvals, including approval of its most recent push. She checks
+  this on GitHub before any token reaches the sandbox, and refuses the task
+  otherwise. A person's chat isn't held to this: their pushes stay within the
+  one repository they passed the push check for. See README, "What a token can
+  reach", and "Set it up" for the ruleset.
+- **Other agents** — a mesh message or task from anyone but a room's
+  overseer, or an A2A call, can't send Ada to a repository and never gets a
+  sign-in link. Room tasks come from the overseer.
+- **Not installed** — `work on` or `checkout_repo` on a repository the app
+  doesn't cover fails with who can install the app on it, and where.
 
 ## Secure by default
 

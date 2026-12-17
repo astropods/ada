@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { resolveBaseUrl, callbackPath } from "../agent/auth/base-url.ts";
+import { resolveBaseUrl } from "../agent/auth/base-url.ts";
 
 /**
  * The agent's public base URL.
@@ -53,9 +53,4 @@ test("falls back to the configured port with no request", () => {
   // Chat-minted connect links have no HTTP request to derive an origin from.
   expect(resolveBaseUrl(undefined, {})).toBe("http://localhost:8080");
   expect(resolveBaseUrl(undefined, { PORT: "3200" })).toBe("http://localhost:3200");
-});
-
-test("builds the callback path GitHub was told about", () => {
-  expect(callbackPath("https://ada.example")).toBe("https://ada.example/auth/github/callback");
-  expect(callbackPath("https://ada.example/")).toBe("https://ada.example/auth/github/callback");
 });

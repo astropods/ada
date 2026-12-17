@@ -20,9 +20,11 @@
  */
 
 import { resolveModel, sandboxEnv } from "../config/model.ts";
+import type { AppSummary } from "../auth/github-app.ts";
 import { sandboxMode } from "../session/sandbox-mode.ts";
 import { sandboxHost } from "../session/remote-sandbox.ts";
 import type { RepoSpec } from "../session/repo.ts";
+import type { Requester } from "../auth/repo-access.ts";
 
 export interface SessionEnv {
   /** `useModel()` ref for this session, e.g. `astro-gateway/claude-opus-4-8`. */
@@ -47,16 +49,21 @@ export interface SessionEnv {
   remote?:
     | { kind: "container"; baseUrl: string; token?: string; subdir?: string }
     | { kind: "astro"; subdir?: string };
-  /** Scrubbed env for the local sandbox, incl. GH_TOKEN when connected. */
+  /** Scrubbed env for the sandbox: the app's bot as git author, and never a GitHub token. */
   sandboxEnv: Record<string, string | undefined>;
-  /** Whether the GitHub App is provisioned on this deployment at all. */
+  /** Whether the GitHub App is configured on this deployment at all. */
   githubConfigured: boolean;
-  /** Whether THIS user has connected their GitHub account. */
+  /** Whether this turn holds an installation token, so `git`/`gh` act as the app. */
   githubConnected: boolean;
+  githubApp?: AppSummary;
   /** The repo this thread is bound to, if any. */
   repo?: RepoSpec;
+  /** Binds this conversation to `spec` for later turns, unless it's bound to another; returns the binding in effect. */
+  bindRepo?: (spec: RepoSpec) => Promise<RepoSpec>;
   /** Messaging/platform identity that owns the session (telemetry attribution). */
   userId?: string;
+  /** Who asked for this turn: checked before Ada works in a repository, and credited on pull requests. */
+  requester?: Requester;
   /**
    * Where this conversation is being read.
    *

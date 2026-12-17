@@ -1,3 +1,6 @@
+import { escapeHtml } from "@astropods/github-appsdk";
+import { SETUP_PATH, type ChatSignInStatus } from "../auth/github-app.ts";
+
 /**
  * Server-rendered HTML the app serves outside the SPA: the access-denied page
  * and the small confirmation pages the OAuth / App-manifest round-trips land
@@ -56,4 +59,43 @@ export function renderPage(title: string, body: string): string {
     `<body style="font-family:system-ui,sans-serif;max-width:40rem;margin:4rem auto;padding:0 1rem">` +
     `<h1>${title}</h1><p>${body}</p></body></html>`
   );
+}
+
+/** Whether chat sign-in works, and the exact step that fixes it. */
+export function chatSignInPage(s: ChatSignInStatus): string {
+  const code = (v: string) => `<code>${escapeHtml(v)}</code>`;
+  const settings = s.settingsUrl
+    ? `<a href="${escapeHtml(s.settingsUrl)}" target="_blank" rel="noopener">the app's settings page on GitHub</a>`
+    : "the app's settings page on GitHub";
+  const callbackStep =
+    `<li>Open ${settings}.</li>` +
+    `<li>Under <b>Identifying and authorizing users</b>, add the <b>Callback URL</b> ${code(s.callbackUrl)}.</li>` +
+    `<li>Leave <b>Request user authorization (OAuth) during installation</b> unchecked, and save.</li>`;
+  const confirm =
+    "<p>GitHub doesn't let Ada read this setting, so this page shows Ready after the next person signs in successfully.</p>";
+  switch (s.state) {
+    case "ready":
+      return renderPage(
+        "Chat sign-in: Ready",
+        "People in chat sign in to GitHub through the app, so Ada can check they can push before she works in a repository.",
+      );
+    case "unavailable":
+      return renderPage("Chat sign-in: Set up the app first", `Create or bring the GitHub App at <a href="${SETUP_PATH}">the setup page</a>.`);
+    case "needs_secret":
+      return renderPage(
+        "Chat sign-in: Two steps left",
+        "This app was brought with its credentials, and sign-in also needs its client secret.</p><ol>" +
+          `<li>On ${settings}, generate a client secret.</li>` +
+          `<li>Set ${code("GITHUB_APP_CLIENT_SECRET")} to it, and add the callback URL ${code(s.callbackUrl)} on the same page. Then redeploy Ada.</li>` +
+          `</ol>${confirm}<p>`,
+      );
+    case "needs_callback":
+      return renderPage(
+        "Chat sign-in: One step left",
+        "Until GitHub knows Ada's sign-in address, people who open a sign-in link see " +
+          `"This GitHub App must be configured with a callback URL".</p><ol>${callbackStep}</ol>${confirm}<p>`,
+      );
+    default:
+      return s.state satisfies never;
+  }
 }

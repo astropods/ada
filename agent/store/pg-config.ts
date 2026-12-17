@@ -8,7 +8,7 @@
  * of them connected and the other silently falling back.
  *
  * Table namespaces do not collide: Flue prefixes everything `flue_`, Ada owns
- * `github_tokens` and `kv`.
+ * `kv`.
  *
  * `KNOWLEDGE_DB_*` is accepted alongside `POSTGRES_*` because the platform has
  * injected both spellings depending on how the knowledge store is declared.
@@ -44,4 +44,22 @@ export function describePg(env: NodeJS.ProcessEnv = process.env): string {
   if (!postgresConfigured(env)) return "not configured";
   const c = pgConfig(env);
   return `${c.user ?? "?"}@${c.host}:${c.port}/${c.database ?? "?"}`;
+}
+
+interface ErrorEmitter {
+  on(event: "error", listener: (err: Error) => void): unknown;
+}
+
+/** Logs a lost Postgres connection, so `pg`'s `error` event doesn't crash the process. */
+export function pgErrorLogger(label: string): (err: Error) => void {
+  return (err) => console.error(`[ada] postgres: ${label} connection lost:`, err.message);
+}
+
+/**
+ * `pg` emits `error` on a pool for an idle client that drops, and Node exits on
+ * an `error` event with no listener. The next query reconnects.
+ */
+export function survivePgErrors<T extends ErrorEmitter>(pool: T, label: string): T {
+  pool.on("error", pgErrorLogger(label));
+  return pool;
 }
